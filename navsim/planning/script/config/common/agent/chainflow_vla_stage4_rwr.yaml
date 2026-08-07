@@ -1,0 +1,75 @@
+# Stage4: reward-weighted regression on the diffusion decoder, warm-started from stage2.
+#
+# Stage 2 trains this decoder to reconstruct the human trajectory. That target is worse than
+# the model it supervises -- the paper's table puts ego_progress at 91.9 for the model against
+# 87.5 for the Human Driver -- so here the target is replaced by the decoder's own samples,
+# weighted by the simulator reward each one earns. Nothing else changes: same denoising loss,
+# different target. That substitution is what makes it a policy-improvement step.
+#
+# Why the diffusion decoder and not the selector. Three selector-side objectives scored 0.9326,
+# 0.9442 and 0.9460 against stage2's 0.9485, because the selector can only reorder a fixed pool
+# whose ceiling is 0.9947 and whose trainable headroom measured only ~0.014. The AR/diffusion
+# split diagnostic (tools/run_eval_ar_gap.sh, 400 navtest scenes) showed this decoder is a very
+# different lever: it is worth +0.028 on the deployed trajectory and it moves the oracle itself
+# by +0.004, which no amount of reranking can do. It also leaves headroom -- it currently lowers
+# the pool mean by 0.009 and improves only 18% of the 64 modes.
+#
+# The numbers to watch, in order:
+#   train/best_score           oracle of 64. Must not fall below the selected score, or the pool
+#                              is collapsing onto something worse than what stage2 already picks.
+#   train/rwr_mean_score       mean of 64. This is the term the objective should raise; on full
+#                              navtest it is 0.824 against a selected 0.9485, so there is a lot
+#                              of room and raising it lifts the selection for free.
+#   train/score                score of the proposal the frozen scorer actually selects -- the
+#                              deployed metric. The scorer is run under no_grad to expose it.
+#   train/rwr_min_pairwise_l1  closest pair among the 64. The direct collapse readout.
+#   train/rwr_effective_modes  how many modes the reward weights actually supervise.
+defaults:
+  - chainflow_vla_stage2
+  - _self_
+
+config:
+  # Swaps the diffusion decoder's training branch: sample with the deployment sampler (12-step
+  # DDIM, in eval mode), then denoise towards those samples instead of towards the GT.
+  rwr_enabled: true
+  # Freeze everything but the diffusion decoder. The AR anchors must stay fixed -- they are what
+  # keeps the 64 outputs distinct, since each mode is conditioned on its own anchor.
+  train_diffusion_decoder_only: true
+  # Do not train the scorer. It is still run under no_grad so `train/score` reports the deployed
+  # metric; re-fitting it to the new proposal distribution is a separate stage.
+  train_scorer: false
+
+####################
+# Loss weights: only the reward-weighted denoising term has a gradient path. The rest are zeroed
+# so the logged `loss` is this objective and nothing else.
+loss:
+  trajectory_weight: 0.0
+  final_score_weight: 0.0
+  pred_ce_weight: 0.0
+  pred_l1_weight: 0.0
+  pred_area_weight: 0.0
+  agent_class_weight: 0.0
+  agent_box_weight: 0.0
+  bev_semantic_weight: 0.0
+  # The GT-target denoising loss. Its training branch is not even reachable with rwr_enabled.
+  diffusion_loss_weight: 0.0
+  diffusion_trajectory_loss_weight: 0.0
+  rwr_weight: 1.0
+  # Temperature on the reward weights, and the collapse control. 0 puts the whole gradient on the
+  # best sample of each scene: maximum improvement pressure, maximum pull towards one behaviour.
+  # Raising it flattens the weights until every mode merely regresses onto its own output, which
+  # is a fixed point and learns nothing. Start hard and read rwr_effective_modes.
+  rwr_beta: 0.0
+
+####################
+# Optimizer / scheduler: the decoder is 12 DiT layers, and each step now runs the 12-step sampler
+# plus a training pass, so epochs are expensive. Checkpoint selection is on real navtest.
+#
+# base_lr is a quarter of stage2's 2e-4. The module is warm-started and already converged, and at
+# rwr_beta=0 the whole gradient lands on one sample per scene, so the signal is not weak -- the
+# risk here is moving the pool too fast to read, not too slowly. This is the first knob to sweep.
+lr_args:
+  base_lr: 5e-5
+scheduler_args:
+  num_epochs: 2
+  dataset_size: 85000
