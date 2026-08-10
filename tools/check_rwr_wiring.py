@@ -2,34 +2,46 @@
 Wiring check for the stage4 reward-weighted-regression stage. CPU only, no data, no
 checkpoint, seconds.
 
-Stage 4 replaces the diffusion decoder's training target: instead of denoising towards the
-human trajectory it denoises towards its own samples, weighted by the simulator reward each
-one earns. Six things are worth verifying mechanically because getting any of them wrong is
-silent, and three of them were silent failures in the selector stage before:
+Stage 4 replaces the diffusion decoder's training target: each of the 64 modes draws G
+trajectories from its own frozen AR anchor and denoises towards the best-rewarded one instead of
+towards the human trajectory. Six things are worth verifying mechanically because getting any of
+them wrong is silent, and two of them have already cost a full run:
 
 1. The eval path is untouched, so an untrained stage4 checkpoint reproduces stage2 exactly.
    That is the rollback guarantee: the score cannot start below 94.85.
-2. The reward and the loss are aligned by mode index. The reward is computed on
-   ``pred["proposals"]``, so those must be the *sampled* proposals the per-mode MSE was built
-   from, produced by the 12-step deployment sampler in eval mode -- not the train branch's
-   one-step reconstruction of a GT-noised sample. Getting this wrong trains the decoder to
-   improve a distribution it never sees at deployment, which is exactly how the selector
-   stage's first run wasted four epochs.
-3. The reward weights are non-negative and normalised, and at beta=0 the gradient lands only
-   on the best-rewarded mode. Non-negativity is not cosmetic: a signed advantage would ask the
-   network to *maximise* the denoising MSE on below-average samples, which is unbounded.
+2. The comparison group is one anchor's G draws, and those draws are actually different. Group 0
+   must be the deployment sampler's output, because that is the set the frozen scorer selects
+   from and the set `train/score` reports. If the G draws were identical there would be nothing
+   to rank and the objective would be a fixed point -- which is exactly what run 1 was, ranking
+   the 64 modes against each other: each mode is conditioned on its own anchor, so that ranks
+   *conditionings*, and a per-mode target cannot express "be the other conditioning". Two epochs
+   of it moved navtest by -0.0002.
+3. The reward stays aligned with the sample it was earned on through the flatten/reshape that
+   the single simulator call needs, the weights are non-negative and normalised, and a mode whose
+   G draws all tie contributes exactly zero. Non-negativity is not cosmetic: a signed advantage
+   would ask the network to *maximise* the denoising MSE on below-average samples, which is
+   unbounded.
 4. Only the diffusion decoder is trainable, and the AR anchors in particular are frozen --
-   they are what keeps the 64 outputs distinct.
-5. Optimising the objective reinforces the rewarded mode specifically, and the collapse
-   readout responds. If the loss fell equally on every mode this would be self-distillation
-   with no policy improvement in it.
+   they are what keeps the 64 outputs distinct, and they are the conditioning each group is
+   drawn from.
+5. Optimising the objective moves the rewarded mode towards the rewarded *draw* specifically.
+   If the loss fell equally on every mode and every draw this would be self-distillation with no
+   policy improvement in it.
 6. The model is *constructed* in the right mode, because Lightning >= 2.2 does not call
    LightningModule.train() at the start of fit. Dropout left live in the frozen AR path moves
    the anchors by ~0.05 m, which is (2) again by a different route.
+7. Every trainable tensor still receives a gradient under AMP. The no_grad sampler and the
+   training pass share one autocast region, and autocast caches the fp16 copy of every
+   nn.Linear weight: the copies made under no_grad carry no grad_fn, so the training pass
+   inherits them and the gradient never reaches the fp32 parameter. Runs 1 and 2 both trained
+   51 of the decoder's 265 tensors -- only the norm and embedding ones, which autocast does not
+   cast -- while reporting a perfectly healthy loss. This is also what DDP was reporting as
+   unused parameters.
 
 Passing this means the plumbing is right, not that the objective works. There is no held-out
 set here and the reward is synthetic, so it cannot see a generalisation failure -- the
-selector stage's check passed while three objectives lost PDMS on navtest.
+selector stage's check passed while three objectives lost PDMS on navtest, and run 1 of this
+stage passed the equivalent of every check here while learning nothing.
 
 Run:
     bash tools/run_check_rwr_wiring.sh
@@ -90,87 +102,192 @@ def check_eval_path_unchanged(stage2_config, stage4_config) -> None:
     assert identical, "rwr changed the eval path; a stage4 checkpoint would not reproduce 94.85"
 
 
-def check_reward_alignment(stage4_config) -> Tuple[TrajectoryDecoder, Dict[str, torch.Tensor]]:
+def check_reward_alignment(stage4_config) -> None:
     print()
     print("=" * 78)
-    print("CHECK 2  the reward and the loss are aligned by mode index")
+    print("CHECK 2  the group is one anchor's G draws, they differ, and draw 0 is deployment")
     print("=" * 78)
     generator = torch.Generator().manual_seed(1)
     inputs = decoder_inputs(stage4_config, generator)
     decoder = build_decoder(stage4_config).train()
+    group_size = int(stage4_config.rwr_group_size)
 
     output = decoder(**inputs)
     proposals = output["proposals"]
+    group = output["rwr_group_proposals"]
     aux = output["diffusion_aux_list"][0]
     per_mode_mse = aux["rwr_per_mode_mse"]
 
-    # What the deployment sampler produces for the same inputs. `proposals` has to be this,
-    # because that is the tensor the simulator reward will be computed on.
+    # What the deployment sampler produces for the same inputs. Draw 0 has to be this, because it
+    # is the set the frozen scorer selects from and the set `train/score` reports.
     decoder.eval()
     with torch.no_grad():
         deployed = decoder(**inputs)["proposals"]
 
-    matches_deployed = bool(torch.equal(proposals, deployed))
-    print(f"  proposals shape {tuple(proposals.shape)}, per-mode mse {tuple(per_mode_mse.shape)}")
-    print(f"  train-mode proposals equal the eval-mode sampler output: {matches_deployed}")
+    # Spread within one anchor's group. Zero here means the reward has nothing to rank and the
+    # objective is a fixed point, which is run 1's failure.
+    within_anchor = (group[:, 1:] - group[:, :1]).abs().mean().item()
+    across_modes = (group[:, 0, 1:] - group[:, 0, :1]).abs().mean().item()
+
+    print(f"  group shape {tuple(group.shape)}, per-mode mse {tuple(per_mode_mse.shape)}")
+    print(f"  G = {group_size} (must be >= 2)")
+    print(f"  draw 0 equals the eval-mode sampler output: {bool(torch.equal(proposals, deployed))}")
+    print(f"  proposals are draw 0: {bool(torch.equal(proposals, group[:, 0]))}")
+    print(f"  mean |draw g - draw 0| within an anchor: {within_anchor:.4f}")
+    print(f"  mean |mode m - mode 0| for reference:    {across_modes:.4f}")
     print(f"  proposals carry a gradient: {proposals.requires_grad}")
     print(f"  per-mode mse carries a gradient: {per_mode_mse.requires_grad}")
     print(f"  GT-target aux keys present: {sorted(set(aux) - {'rwr_per_mode_mse'})}")
 
-    assert per_mode_mse.shape == proposals.shape[:2]
-    assert matches_deployed, "the reward would be computed on a different distribution than the loss"
+    assert group_size >= 2, "with one draw per anchor there is nothing to rank"
+    assert per_mode_mse.shape == (group.shape[0], group_size, group.shape[2])
+    assert torch.equal(proposals, group[:, 0])
+    assert torch.equal(proposals, deployed), "draw 0 is not the distribution deployment sees"
+    assert within_anchor > 0.0, "the G draws are identical; the advantage is identically zero"
     assert not proposals.requires_grad, "proposals should be a no-grad sample"
     assert per_mode_mse.requires_grad, "the learning signal has no gradient"
     # The GT branch must not also run: its target is the human trajectory, which is the thing
     # this stage exists to stop imitating.
     assert "pred_delta_normed" not in aux
-    return decoder, inputs
 
 
 def check_weights(stage4_config, agent_config) -> None:
     print()
     print("=" * 78)
-    print("CHECK 3  reward weights: non-negative, normalised, selective at beta=0")
+    print("CHECK 3  reward alignment through the reshape, then the weights")
     print("=" * 78)
     loss_kwargs = OmegaConf.to_container(agent_config.loss, resolve=True)
     num_modes = stage4_config.proposal_num
+    group_size = int(stage4_config.rwr_group_size)
     generator = torch.Generator().manual_seed(2)
+    hard = ChainFlowVLALoss(**{**loss_kwargs, "rwr_beta": 0.0})
 
-    # The reward's tie structure matters: on navtest ~22.6 of 64 proposals sit within 1e-3 of
-    # the oracle while the mean of 64 is 0.824, so a flat uniform draw is not representative.
-    reward = 0.5 + 0.45 * torch.rand(BATCH, num_modes, generator=generator)
-    reward[:, 0] = 0.999
-    per_mode_mse = torch.rand(BATCH, num_modes, generator=generator).requires_grad_(True)
+    group = torch.randn(
+        BATCH, group_size, num_modes, stage4_config.num_poses, 3, generator=generator
+    )
+
+    # A reward that is a deterministic function of the sample's own geometry, so a transpose
+    # anywhere between the simulator call and the loss shows up as a mismatch. The simulator is
+    # called once on the flattened `[batch, G * modes]` set; this is the only thing that keeps
+    # each score attached to the sample that earned it. Packed the way the real scorer packs it --
+    # seven channels with `final` last -- so `final_scores` is a strided slice here too.
+    def geometric_reward(_targets, proposals, test=False):
+        reward = proposals[..., 0].mean(dim=-1)
+        target_scores = torch.stack([reward] * 7, dim=-1)
+        final_scores = target_scores[..., -1]
+        return final_scores, final_scores.amax(dim=1), target_scores, None, None, None
+
+    scoring = hard._invoke_scoring(geometric_reward, {}, group.flatten(1, 2))
+    scoring = hard._split_group_scoring(scoring, group_size, num_modes)
+    group_scores = scoring["rwr_group_scores"]
+    expected = group[..., 0].mean(dim=-1)
+    aligned = bool(torch.allclose(group_scores, expected))
+    deployed_scores_match = bool(torch.equal(scoring["final_scores"], group_scores[:, 0]))
+    sub_metrics_sliced = tuple(scoring["target_scores"].shape) == (BATCH, num_modes, 7)
+    print(f"  each score sits on the sample that earned it: {aligned}")
+    print(f"  final_scores is the deployed draw: {deployed_scores_match}")
+    print(f"  sub-metrics sliced back to the deployed draw: {sub_metrics_sliced}")
+    assert aligned, "the reward is misaligned with the samples; the objective trains noise"
+    assert deployed_scores_match
+    assert sub_metrics_sliced
+
+    # Now the weights. Mode `winner` has a better draw at g=1; every other mode's draws tie, so
+    # those modes have nothing to learn and must contribute exactly zero.
+    winner = 7
+    reward = torch.full((BATCH, group_size, num_modes), 0.80)
+    reward[:, 1, winner] = 0.99
+    per_mode_mse = torch.rand(
+        BATCH, group_size, num_modes, generator=generator
+    ).requires_grad_(True)
     pred = {
         "diffusion_aux_list": [{"rwr_per_mode_mse": per_mode_mse}],
-        "proposals": torch.randn(BATCH, num_modes, stage4_config.num_poses, 3, generator=generator),
+        "proposals": group[:, 0],
     }
-    scoring = {"final_scores": reward, "best_scores": reward.amax(dim=1)}
+    scoring = {"final_scores": reward[:, 0], "rwr_group_scores": reward}
 
-    hard = ChainFlowVLALoss(**{**loss_kwargs, "rwr_beta": 0.0})
     out = hard._rwr_loss_bundle(pred, scoring, torch.zeros(()))
     out["rwr_loss"].backward()
     weights = per_mode_mse.grad * BATCH  # d/dmse of a batch mean is weights / BATCH
 
+    tied_weight = weights.sum(dim=1)[:, torch.arange(num_modes) != winner].abs().max().item()
     print(f"  min weight: {weights.min().item():.3e}  (must be >= 0)")
-    print(f"  per-scene weight sum: {weights.sum(dim=1).tolist()}")
-    print(f"  effective modes at beta=0: {out['rwr_effective_modes'].item():.3f}")
-    print(f"  gradient concentrated on the reward argmax: "
-          f"{bool(torch.equal(weights.argmax(dim=1), reward.argmax(dim=1)))}")
+    print(f"  per-scene weight sum: {weights.sum(dim=(1, 2)).tolist()}")
+    print(f"  largest weight on a mode whose G draws tie: {tied_weight:.3e}  (must be 0)")
+    print(f"  weight on the rewarded draw g=1 of mode {winner}: "
+          f"{weights[:, 1, winner].mean().item():.4f}")
+    print(f"  weight on the unrewarded draw g=0 of mode {winner}: "
+          f"{weights[:, 0, winner].mean().item():.4f}")
+    print(f"  effective modes: {out['rwr_effective_modes'].item():.3f}")
+    print(f"  group gain (best of G over the deployed draw): {out['rwr_group_gain'].item():.4f}")
+    print(f"  improve frac: {out['rwr_improve_frac'].item():.4f}")
     assert weights.min() >= 0.0, "a negative weight maximises the denoising MSE and diverges"
-    assert torch.allclose(weights.sum(dim=1), torch.ones(BATCH), atol=1e-6)
-    assert torch.equal(weights.argmax(dim=1), reward.argmax(dim=1))
-    assert out["rwr_effective_modes"].item() < 1.5
+    assert torch.allclose(weights.sum(dim=(1, 2)), torch.ones(BATCH), atol=1e-6)
+    assert tied_weight == 0.0, "a mode with nothing to win is still being pulled"
+    assert weights[:, 0, winner].abs().max() == 0.0, "beta=0 must target only the best draw"
+    assert out["rwr_effective_modes"].item() < 1.5  # one mode has an advantage, so ~1
+    assert abs(out["rwr_group_gain"].item() - 0.19 / num_modes) < 1e-4
+    assert abs(out["rwr_improve_frac"].item() - 1.0 / num_modes) < 1e-6
 
-    # A larger temperature has to spread the weights, or the knob is not a knob.
+    # A larger temperature has to spread the weights over the group, or the knob is not a knob.
     per_mode_mse.grad = None
-    soft = ChainFlowVLALoss(**{**loss_kwargs, "rwr_beta": 0.05})
+    soft = ChainFlowVLALoss(**{**loss_kwargs, "rwr_beta": 0.5})
     soft_out = soft._rwr_loss_bundle(pred, scoring, torch.zeros(()))
     soft_out["rwr_loss"].backward()
     soft_weights = per_mode_mse.grad * BATCH
-    print(f"  effective modes at beta=0.05: {soft_out['rwr_effective_modes'].item():.3f}")
+    print(f"  weight on g=0 of mode {winner} at beta=0.5: "
+          f"{soft_weights[:, 0, winner].mean().item():.4f}")
     assert soft_weights.min() >= 0.0
-    assert soft_out["rwr_effective_modes"].item() > out["rwr_effective_modes"].item()
+    assert soft_weights[:, 0, winner].min() > 0.0, "rwr_beta does not soften the group choice"
+
+    # Every draw of every mode tied: nothing to improve anywhere, so the term must vanish
+    # entirely rather than regress each mode onto its own output -- that fixed point is run 1.
+    flat = {"final_scores": reward[:, 0], "rwr_group_scores": torch.full_like(reward, 0.9)}
+    flat_out = hard._rwr_loss_bundle(pred, flat, torch.zeros(()))
+    print(f"  loss when every draw ties: {flat_out['rwr_loss'].item():.3e}  (must be 0)")
+    assert flat_out["rwr_loss"].item() == 0.0
+
+    # The safe-corridor ramp. It decides the target per scene: a pool whose proposals are all
+    # safety-perfect gets pushed towards the best of G, a pool where nothing is safe gets held on
+    # its own draw 0. Held has to mean *held*, not "no gradient" -- a mode with zero weight drifts
+    # with the shared parameters instead of staying put, which is why the narrow end is a uniform
+    # weight onto draw 0 rather than an empty one.
+    def scene_weight_case(perfect_modes: int):
+        target_scores = torch.zeros(BATCH, num_modes, 7)
+        target_scores[:, :perfect_modes, :] = 1.0
+        graded = {
+            "final_scores": reward[:, 0],
+            "rwr_group_scores": reward,
+            "target_scores": target_scores,
+        }
+        per_mode_mse.grad = None
+        bundle = hard._rwr_loss_bundle(pred, graded, torch.zeros(()))
+        bundle["rwr_loss"].backward()
+        return bundle, per_mode_mse.grad * BATCH
+
+    wide, wide_w = scene_weight_case(num_modes)
+    narrow, narrow_w = scene_weight_case(0)
+    half, half_w = scene_weight_case(round(0.875 * num_modes))
+    print(f"  scene weight, every proposal safe: {wide['rwr_scene_weight'].item():.3f}"
+          f"  (safe_frac {wide['rwr_safe_frac'].item():.3f})")
+    print(f"  scene weight, no proposal safe: {narrow['rwr_scene_weight'].item():.3f}"
+          f"  (safe_frac {narrow['rwr_safe_frac'].item():.3f})")
+    print(f"  scene weight, 87.5% safe: {half['rwr_scene_weight'].item():.3f}")
+    print(f"  wide: weight on the rewarded draw of mode {winner}: "
+          f"{wide_w[:, 1, winner].mean().item():.4f}")
+    print(f"  narrow: weight on the rewarded draw of mode {winner}: "
+          f"{narrow_w[:, 1, winner].mean().item():.3e}  (must be 0)")
+    print(f"  narrow: weight on draw 0, per mode: {narrow_w[:, 0].mean().item():.4f}"
+          f"  (uniform is {1.0 / num_modes:.4f})")
+    assert abs(wide["rwr_scene_weight"].item() - 1.0) < 1e-6
+    assert narrow["rwr_scene_weight"].item() == 0.0
+    assert abs(half["rwr_scene_weight"].item() - 0.5) < 1e-3, "the ramp is not linear in safe_frac"
+    # A safe pool must behave exactly like the unweighted objective, or the guard is not a guard
+    # but a rescaling of everything.
+    assert torch.allclose(wide_w, weights, atol=1e-6)
+    assert narrow_w[:, 1].abs().max() == 0.0, "a narrow scene is still being pushed off draw 0"
+    assert torch.allclose(narrow_w[:, 0], torch.full_like(narrow_w[:, 0], 1.0 / num_modes),
+                          atol=1e-6), "a narrow scene must hold every mode, not just the rewarded"
+    assert torch.allclose(narrow_w.sum(dim=(1, 2)), torch.ones(BATCH), atol=1e-6)
 
     # The collapse readout has to actually read collapse.
     collapsed = dict(pred)
@@ -209,7 +326,7 @@ def check_frozen_parameters(agent_config) -> None:
 def check_optimisation_is_selective(stage4_config, agent_config) -> None:
     print()
     print("=" * 78)
-    print("CHECK 5  optimising the objective reinforces the rewarded mode specifically")
+    print("CHECK 5  optimising moves the rewarded mode towards the rewarded draw")
     print("=" * 78)
     loss_kwargs = OmegaConf.to_container(agent_config.loss, resolve=True)
     loss_module = ChainFlowVLALoss(**{**loss_kwargs, "rwr_beta": 0.0})
@@ -217,13 +334,15 @@ def check_optimisation_is_selective(stage4_config, agent_config) -> None:
     inputs = decoder_inputs(stage4_config, generator)
     decoder = build_decoder(stage4_config).train()
     num_modes = stage4_config.proposal_num
+    group_size = int(stage4_config.rwr_group_size)
 
-    # A fixed reward that names one mode, held constant across steps so that any change in the
-    # per-mode MSE is attributable to the objective rather than to a moving target.
-    reward = torch.full((BATCH, num_modes), 0.80)
-    winner = 7
-    reward[:, winner] = 0.99
-    scoring = {"final_scores": reward, "best_scores": reward.amax(dim=1)}
+    # A fixed reward that names one draw of one mode, held constant across steps so that any
+    # change in the per-mode MSE is attributable to the objective rather than to a moving target.
+    # Every other mode's draws tie, so they must not move.
+    winner_mode, winner_draw = 7, 1
+    reward = torch.full((BATCH, group_size, num_modes), 0.80)
+    reward[:, winner_draw, winner_mode] = 0.99
+    scoring = {"final_scores": reward[:, 0], "rwr_group_scores": reward}
 
     optimizer = torch.optim.Adam(
         [p for p in decoder.diffusion_decoder.parameters() if p.requires_grad], lr=1e-3
@@ -232,10 +351,8 @@ def check_optimisation_is_selective(stage4_config, agent_config) -> None:
     def measure() -> Tuple[torch.Tensor, float]:
         torch.manual_seed(11)  # same timestep and noise draw every time, so this is comparable
         output = decoder(**inputs)
+        bundle = loss_module._rwr_loss_bundle(output, scoring, torch.zeros(()))
         aux = output["diffusion_aux_list"][0]
-        bundle = loss_module._rwr_loss_bundle(
-            {**output, **{"proposals": output["proposals"]}}, scoring, torch.zeros(())
-        )
         return aux["rwr_per_mode_mse"].detach().clone(), bundle["rwr_min_pairwise_l1"].item()
 
     before, spread_before = measure()
@@ -249,12 +366,21 @@ def check_optimisation_is_selective(stage4_config, agent_config) -> None:
     after, spread_after = measure()
 
     delta = (after - before).mean(dim=0)
-    others = torch.cat([delta[:winner], delta[winner + 1:]])
-    print(f"  mse change at the rewarded mode {winner}: {delta[winner].item():+.5f}")
-    print(f"  mean mse change at the other {num_modes - 1} modes: {others.mean().item():+.5f}")
-    print(f"  min pairwise L1 among proposals: {spread_before:.4f} -> {spread_after:.4f}")
-    assert delta[winner] < 0.0, "the rewarded mode did not improve; the objective does nothing"
-    assert delta[winner] < others.mean(), "the loss is not selective; this is plain self-distillation"
+    rewarded = delta[winner_draw, winner_mode]
+    other_modes = torch.cat(
+        [delta[winner_draw, :winner_mode], delta[winner_draw, winner_mode + 1:]]
+    )
+    print(f"  mse change at the rewarded draw {winner_draw} of mode {winner_mode}: "
+          f"{rewarded.item():+.5f}")
+    print(f"  mse change at the unrewarded draw of the same mode: "
+          f"{delta[1 - winner_draw, winner_mode].item():+.5f}")
+    print(f"  mean mse change at the other {num_modes - 1} modes: "
+          f"{other_modes.mean().item():+.5f}")
+    print(f"  min pairwise L1 among the deployed proposals: "
+          f"{spread_before:.4f} -> {spread_after:.4f}")
+    assert rewarded < 0.0, "the rewarded draw did not improve; the objective does nothing"
+    assert rewarded < other_modes.mean(), "the loss is not selective across modes"
+    assert rewarded < delta[1 - winner_draw, winner_mode], "the loss is not selective across draws"
 
 
 def check_module_modes(agent_config) -> None:
@@ -295,6 +421,48 @@ def check_module_modes(agent_config) -> None:
     print("  invariant survives the eval/train toggle around validation: True")
 
 
+def check_amp_gradient_coverage(stage4_config, agent_config) -> None:
+    print()
+    print("=" * 78)
+    print("CHECK 7  under AMP every trainable tensor still receives a gradient")
+    print("=" * 78)
+    # This stage runs the sampler under no_grad and then a training pass, both inside the one
+    # autocast region Lightning opens per step. Autocast caches the fp16 copy it makes of every
+    # nn.Linear weight; the copies made during sampling carry no grad_fn, and the training pass
+    # reuses them, so the gradient never reaches the fp32 parameter. It is silent -- the loss is
+    # a healthy non-zero number and only norm/embedding tensors (not on autocast's cast list)
+    # keep training. Runs 1 and 2 both trained 51 of 265 tensors this way, which is also what DDP
+    # was reporting as unused parameters. The signature is `grad is None`, not a small gradient,
+    # so that is what is asserted; magnitudes are meaningless on a fresh init whose output
+    # projection is zero-initialised.
+    loss_kwargs = OmegaConf.to_container(agent_config.loss, resolve=True)
+    loss_module = ChainFlowVLALoss(**loss_kwargs)
+    generator = torch.Generator().manual_seed(5)
+    inputs = decoder_inputs(stage4_config, generator)
+    decoder = build_decoder(stage4_config).train()
+    group_size = int(stage4_config.rwr_group_size)
+    reward = torch.rand(
+        BATCH, group_size, stage4_config.proposal_num, generator=generator
+    ) * 0.2 + 0.8
+    scoring = {"final_scores": reward[:, 0], "rwr_group_scores": reward}
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16, cache_enabled=True):
+        output = decoder(**inputs)
+        loss = loss_module._rwr_loss_bundle(output, scoring, torch.zeros(()))["rwr_loss"]
+    loss.backward()
+
+    params = list(decoder.diffusion_decoder.named_parameters())
+    disconnected = [name for name, p in params if p.requires_grad and p.grad is None]
+    print(f"  rwr_loss under autocast: {loss.item():.4f}")
+    print(f"  trainable tensors: {len(params)}, disconnected: {len(disconnected)}")
+    if disconnected:
+        print(f"  first disconnected: {disconnected[:6]}")
+    assert not disconnected, (
+        f"{len(disconnected)} of {len(params)} diffusion-decoder tensors get no gradient under "
+        "autocast; the no_grad sampler poisoned the autocast weight cache"
+    )
+
+
 def main() -> None:
     stage4_agent = load_config("chainflow_vla_stage4_rwr")
     stage2_agent = load_config("chainflow_vla_stage2")
@@ -307,6 +475,7 @@ def main() -> None:
     check_frozen_parameters(stage4_agent)
     check_optimisation_is_selective(stage4_config, stage4_agent)
     check_module_modes(stage4_agent)
+    check_amp_gradient_coverage(stage4_config, stage4_agent)
 
     print()
     print("=" * 78)

@@ -18,7 +18,7 @@ set -euo pipefail
 
 REPO=/data/navsim/ChainFlow-VLA
 PYTHON=/data/conda/envs/chainflow-vla/bin/python
-CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/weights/stage_2/stage2_navtrainval_9485.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36/lightning_logs/version_2/checkpoints/epoch-epoch=39-step-step=86040.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 
 # Precomputed InternVL hidden states. Verified to hold last_hidden_state

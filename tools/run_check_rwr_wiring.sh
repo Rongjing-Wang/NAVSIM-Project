@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Wiring check for the stage4 reward-weighted-regression stage: that the eval path is
-# unchanged, that the reward and the loss are aligned by mode index, that the reward weights
-# are non-negative and selective, what stays frozen, and that optimising the objective
-# actually reinforces the rewarded mode. CPU only, seconds, no data or checkpoint.
+# Wiring check for the stage4 reward-weighted-regression stage: that the eval path is unchanged,
+# that each anchor's G draws are distinct and draw 0 is the deployment one, that the reward stays
+# attached to the sample that earned it through the single flattened simulator call, that the
+# weights are non-negative and vanish where nothing can be won, what stays frozen, and that
+# optimising the objective moves the rewarded mode towards the rewarded draw. CPU only, seconds,
+# no data or checkpoint.
 #
 #   bash tools/run_check_rwr_wiring.sh
 set -euo pipefail

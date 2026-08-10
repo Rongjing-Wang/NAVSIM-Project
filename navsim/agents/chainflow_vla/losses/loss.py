@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 import numpy as np
@@ -62,6 +62,8 @@ class ChainFlowVLALoss(nn.Module):
         rl_safety_guard: bool = True,
         rwr_weight: float = 0.0,
         rwr_beta: float = 0.0,
+        rwr_safe_frac_lo: float = 0.80,
+        rwr_safe_frac_hi: float = 0.95,
         **kwargs,
     ):
         super().__init__()
@@ -96,6 +98,12 @@ class ChainFlowVLALoss(nn.Module):
         self.rl_safety_guard = bool(rl_safety_guard)
         self.rwr_weight = float(rwr_weight)
         self.rwr_beta = float(rwr_beta)
+        # Where the improvement pressure fades out, measured as the fraction of the 64 proposals
+        # that are safety-perfect. Fitted on the run that lost 0.0137: split navtest by this
+        # quantity and the per-scene delta is -0.101 below 0.25, crosses zero at ~0.85, and is
+        # +0.001 above 0.98. 91% of that run's total loss came from the narrowest 21% of scenes.
+        self.rwr_safe_frac_lo = float(rwr_safe_frac_lo)
+        self.rwr_safe_frac_hi = float(rwr_safe_frac_hi)
 
     @staticmethod
     def _scalar_zero_like_reference(ref: torch.Tensor) -> torch.Tensor:
@@ -128,6 +136,37 @@ class ChainFlowVLALoss(nn.Module):
             "gt_valid": gt_valid,
             "gt_ego_areas": gt_ego_areas,
         }
+
+    @staticmethod
+    def _split_group_scoring(
+        scoring: Dict[str, Any],
+        group_size: int,
+        num_modes: int,
+    ) -> Dict[str, Any]:
+        """
+        Split a reward computed on all ``group_size * num_modes`` samples into its parts.
+
+        One simulator call covers the whole group, because the simulator cost is per scene-sample
+        and batching them costs nothing extra in Python. Everything downstream of the rwr term
+        expects the deployed proposal set only; the flattening is group-major and group 0 is the
+        deployment draw, so that is the leading ``num_modes`` entries.
+        """
+        final_scores = scoring["final_scores"]
+        if final_scores is None:
+            return scoring
+        out = dict(scoring)
+        # reshape, not view: `final_scores` arrives as the last channel of `target_scores`, so it
+        # is a strided slice rather than a contiguous tensor.
+        out["rwr_group_scores"] = final_scores.reshape(
+            final_scores.shape[0], group_size, num_modes
+        )
+        out["final_scores"] = out["rwr_group_scores"][:, 0]
+        out["best_scores"] = out["final_scores"].amax(dim=1)
+        for key in ("target_scores", "gt_states", "gt_valid", "gt_ego_areas"):
+            value = out.get(key)
+            if value is not None:
+                out[key] = value[:, :num_modes]
+        return out
 
     @staticmethod
     def _zeroed_pdm_score_outputs(zero: torch.Tensor) -> Dict[str, torch.Tensor]:
@@ -323,23 +362,38 @@ class ChainFlowVLALoss(nn.Module):
         zero: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         """
-        Denoise towards the decoder's own best samples instead of towards the human trajectory.
+        Denoise each mode towards the best of its own ``G`` samples, weighted by what that wins.
 
         Stage 2 trains this decoder to reconstruct ``targets["trajectory"]``, but the imitation
         target is worse than the model: the paper's own table puts ego_progress at 91.9 for the
-        model against 87.5 for the Human Driver. Here the target is instead the decoder's own
-        64 samples, weighted by the simulator reward each one earns -- reward-weighted regression,
-        which is what makes this a policy-improvement step rather than more imitation.
+        model against 87.5 for the Human Driver. Here the target is the decoder's own samples
+        instead, which is what makes this a policy-improvement step rather than more imitation.
 
-        Weights are non-negative by construction. A signed advantage would ask the network to
-        *maximise* the denoising MSE on below-average samples, which is unbounded and diverges;
-        that failure has no analogue in LLM GRPO, where ``log pi <= 0`` bounds the same term.
+        The comparison group is one anchor's ``G`` draws, not the 64 modes. Ranking the modes
+        against each other ranks 64 different *conditionings* -- each mode is conditioned on its
+        own frozen AR anchor -- and a per-mode target cannot express "be the other conditioning".
+        The first version of this term did exactly that, so every mode's target was the sample it
+        had just produced; it is a fixed point for any weighting, and a full 2-epoch run confirmed
+        it, moving navtest by -0.0002 while ``rwr_loss`` rose from 0.026 to 0.031.
 
-        ``rwr_beta`` is the one knob, and it is the collapse control: at 0 the whole gradient goes
-        to the best sample (strongest improvement pressure, strongest pull towards one behaviour),
-        and as it grows the weights flatten until every mode is merely regressing onto its own
-        output, which is a fixed point. ``rwr_effective_modes`` reports where on that line a run
-        actually sits, and ``rwr_min_pairwise_l1`` is the direct collapse readout.
+        Two weights, and both are non-negative by construction. A signed advantage would ask the
+        network to *maximise* the denoising MSE on below-average samples, which is unbounded and
+        diverges; that failure has no analogue in LLM GRPO, where ``log pi <= 0`` bounds the same
+        term.
+
+        - Over the group, ``rwr_beta`` picks the target. At 0 it is the best-rewarded draw
+          (best-of-G / RAFT); raising it blends the group's samples, and in the limit every mode
+          regresses onto its own average output, which learns nothing.
+        - Over the modes, the weight is ``max(0, R_best - R_mean)``: how much this anchor's best
+          draw beats its own average. A mode whose ``G`` draws all score the same has nothing to
+          learn and contributes exactly zero gradient, so the term cannot lower itself by
+          disturbing modes that are already at their ceiling. Normalising it per scene is what
+          keeps the loss magnitude comparable across steps, at the cost of not weighting scenes
+          against each other -- read ``rwr_advantage`` for the size of the raw signal.
+
+        ``rwr_group_gain`` is the headroom being chased: how much the best of ``G`` beats the draw
+        deployment actually gets. If it is near zero the sampler has no variance left to exploit
+        and ``G`` is the knob, not the learning rate.
         """
         per_mode_mse = next(
             (
@@ -349,36 +403,106 @@ class ChainFlowVLALoss(nn.Module):
             ),
             None,
         )
-        final_scores = scoring["final_scores"]
-        if self.rwr_weight == 0.0 or per_mode_mse is None or final_scores is None:
+        group_scores = scoring.get("rwr_group_scores")
+        if self.rwr_weight == 0.0 or per_mode_mse is None or group_scores is None:
             return {
                 "rwr_loss": zero,
                 "rwr_mse": zero,
                 "rwr_mean_score": zero,
                 "rwr_effective_modes": zero,
                 "rwr_min_pairwise_l1": zero,
+                "rwr_advantage": zero,
+                "rwr_group_gain": zero,
+                "rwr_improve_frac": zero,
+                "rwr_safe_frac": zero,
+                "rwr_scene_weight": zero,
             }
 
-        reward = final_scores.detach().to(per_mode_mse.dtype)
+        reward = group_scores.detach().to(per_mode_mse.dtype)
+        num_modes = reward.shape[2]
         with torch.no_grad():
+            safe_frac, scene_weight = self._rwr_scene_weight(
+                scoring.get("target_scores"), reward
+            )
             centered = reward - reward.amax(dim=1, keepdim=True)
             if self.rwr_beta > 0.0:
-                weights = torch.softmax(centered / self.rwr_beta, dim=1)
+                group_weights = torch.softmax(centered / self.rwr_beta, dim=1)
             else:
-                # Exact ties share the gradient rather than argmax naming one of them
-                # arbitrarily; on navtest ~22.6 of 64 proposals sit within 1e-3 of the oracle.
-                hard = (centered >= -1e-6).to(per_mode_mse.dtype)
-                weights = hard / hard.sum(dim=1, keepdim=True).clamp_min(1.0)
-            effective_modes = 1.0 / (weights**2).sum(dim=1).clamp_min(1e-12)
+                # Exact ties share the target rather than argmax naming one of them arbitrarily.
+                hard = (centered >= -1e-6).to(reward.dtype)
+                group_weights = hard / hard.sum(dim=1, keepdim=True).clamp_min(1.0)
 
-        rwr_loss = (weights * per_mode_mse).sum(dim=1).mean()
+            reward_best = reward.amax(dim=1)
+            advantage = (reward_best - reward.mean(dim=1)).clamp_min(0.0)
+            advantage_total = advantage.sum(dim=1, keepdim=True)
+            mode_weights = advantage / advantage_total.clamp_min(1e-8)
+            # A scene with nothing to win has all-zero weights, so its effective mode count is 0
+            # rather than the 1/0 the usual formula would report.
+            weight_energy = (mode_weights**2).sum(dim=1)
+            effective_modes = torch.where(
+                advantage_total.squeeze(1) > 0.0,
+                1.0 / weight_energy.clamp_min(1e-12),
+                torch.zeros_like(weight_energy),
+            )
+            group_gain = (reward_best - reward[:, 0]).mean()
+            improve_frac = (advantage > 1e-6).to(reward.dtype).mean()
+
+            # Blend both weightings towards "reproduce the draw you already deploy". Over the
+            # group that means draw 0 instead of the best draw; over the modes it means a uniform
+            # weight instead of an advantage-proportional one, because a mode with zero weight
+            # gets no gradient at all and would drift with the shared parameters rather than being
+            # held. Regressing a mode onto its own draw 0 is a fixed point -- measured over a full
+            # 2-epoch run as -0.0002 on navtest -- which is exactly the wanted behaviour here.
+            anchor_group = torch.zeros_like(group_weights)
+            anchor_group[:, 0] = 1.0
+            w_g = scene_weight[:, None, None]
+            group_weights = w_g * group_weights + (1.0 - w_g) * anchor_group
+            w_m = scene_weight[:, None]
+            mode_weights = w_m * mode_weights + (1.0 - w_m) / num_modes
+
+        selected_mse = (group_weights * per_mode_mse).sum(dim=1)
+        rwr_loss = (mode_weights * selected_mse).sum(dim=1).mean()
         return {
             "rwr_loss": rwr_loss,
             "rwr_mse": per_mode_mse.detach().mean(),
-            "rwr_mean_score": reward.mean(),
+            "rwr_mean_score": reward[:, 0].mean(),
             "rwr_effective_modes": effective_modes.mean(),
             "rwr_min_pairwise_l1": self._min_pairwise_l1(pred["proposals"].detach()),
+            "rwr_advantage": advantage.mean(),
+            "rwr_group_gain": group_gain,
+            "rwr_improve_frac": improve_frac,
+            "rwr_safe_frac": safe_frac.mean(),
+            "rwr_scene_weight": scene_weight.mean(),
         }
+
+    def _rwr_scene_weight(
+        self,
+        target_scores: Optional[torch.Tensor],
+        reward: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        How much improvement pressure this scene gets, from how wide its safe corridor is.
+
+        The run that lost 0.0137 earned +0.0041 on the 95.6% of navtest scenes where no safety
+        term changed and lost 0.0176 on the 444 where one broke -- and 92% of those 444 had all
+        three safety terms perfect beforehand, so nothing in the six sub-scores of the deployed
+        proposal marks them. What does mark them is the *pool*: the fraction of the 64 proposals
+        that are safety-perfect is an empirical width of the safe corridor, and the break rate
+        runs from 12.9% in the narrowest quintile to 0.45% in the widest.
+
+        Weighting per scene rather than per sub-metric is deliberate. 83.6% of all 777k scored
+        proposals are safety-perfect, so the safety channels are a constant 1.0 exactly where a
+        decision has to be made, and re-weighting them cannot change which draw wins -- PDMS
+        argmax already gives up a safety term in 1 scene out of 12146.
+        """
+        if target_scores is None:
+            ones = torch.ones(reward.shape[0], device=reward.device, dtype=reward.dtype)
+            return ones, ones
+        sub = target_scores.detach().to(reward.dtype)[..., list(_RL_SAFETY_CHANNELS)]
+        safe_frac = (sub > 1.0 - 1e-6).all(dim=-1).to(reward.dtype).mean(dim=1)
+        span = max(self.rwr_safe_frac_hi - self.rwr_safe_frac_lo, 1e-6)
+        scene_weight = ((safe_frac - self.rwr_safe_frac_lo) / span).clamp(0.0, 1.0)
+        return safe_frac, scene_weight
 
     @staticmethod
     def _min_pairwise_l1(proposals: torch.Tensor) -> torch.Tensor:
@@ -455,11 +579,19 @@ class ChainFlowVLALoss(nn.Module):
             and not bool(getattr(config, "train_scorer", True))
             and self.rwr_weight == 0.0
         )
+        # Stage4 asks for the reward on every sample of every mode's group, not just on the
+        # deployed set, because that comparison is the whole learning signal. Scoring cost is
+        # linear in the number of samples, so this is the step's dominant cost.
+        group_proposals = pred.get("rwr_group_proposals")
         scoring = self._invoke_scoring(
             None if skip_score_branch else scoring_function,
             targets,
-            proposals,
+            proposals if group_proposals is None else group_proposals.flatten(1, 2),
         )
+        if group_proposals is not None:
+            scoring = self._split_group_scoring(
+                scoring, group_proposals.shape[1], proposals.shape[1]
+            )
 
         trajectory_outputs = compute_trajectory_diversity_bundle(
             proposals,

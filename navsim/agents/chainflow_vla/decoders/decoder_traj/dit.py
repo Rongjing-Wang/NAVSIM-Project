@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 
 from navsim.agents.chainflow_vla.layers.attention import Attention
 from navsim.agents.chainflow_vla.layers.timm_layers import Mlp
@@ -149,6 +150,21 @@ class DiffusionTrajectoryDecoder(nn.Module):
         # towards the decoder's own samples, weighted by their simulator reward. See
         # `_forward_train_rwr`.
         self._rwr_enabled = bool(getattr(config, "rwr_enabled", False))
+        # How many samples each anchor gets. The reward can only be turned into a per-mode target
+        # by comparing samples that share a conditioning, and every mode here is conditioned on
+        # its own frozen AR anchor -- so the comparison group has to be one anchor's G draws, not
+        # the 64 anchors. With G=1 there is nothing to compare and the target of every mode is the
+        # sample it already produced, which is a fixed point: measured over a full 2-epoch run it
+        # moved navtest by -0.0002.
+        self._rwr_group_size = int(getattr(config, "rwr_group_size", 2))
+        if self._rwr_enabled and self._rwr_group_size < 2:
+            raise ValueError(
+                f"rwr_group_size must be >= 2, got {self._rwr_group_size}: a single sample per "
+                "anchor gives the reward nothing to rank and the objective becomes a fixed point."
+            )
+        # Off by default so stage2 is bit-identical; stage4 needs it because G draws multiply the
+        # mode dimension and the 12 blocks' cross-attention activations no longer fit.
+        self._grad_checkpointing = bool(getattr(config, "diffusion_grad_checkpointing", False))
 
         self.action_encoder = WaypointActionEncoder(action_dim=3, hidden_size=self._d_model)
         self.traj_output_proj = nn.Linear(self._d_model, 3)
@@ -284,14 +300,31 @@ class DiffusionTrajectoryDecoder(nn.Module):
         if self._use_ar_proposal_tokens:
             hidden_states = self._append_ar_proposal_tokens(hidden_states, proposals)
             query_token_count = self._num_poses
+        # Recomputing each block in backward instead of storing its internals. The cross-attention
+        # context is the VLM's 1408 tokens expanded per mode, so `to_k`/`to_v` alone are ~0.5 GiB
+        # per block at G=2 (batch 6 x 128 modes), and 12 blocks of that does not fit in 80 GiB.
+        # Only the block boundaries survive, which are 1408/16 times smaller. The sampler runs
+        # under no_grad and is unaffected.
+        use_checkpointing = self._grad_checkpointing and torch.is_grad_enabled()
         for block in self.blocks:
-            hidden_states = block(
-                hidden_states,
-                cond_tokens,
-                conditioning,
-                rotary_embedder=self.rotary_embedder,
-                query_token_count=query_token_count,
-            )
+            if use_checkpointing:
+                hidden_states = torch.utils.checkpoint.checkpoint(
+                    block,
+                    hidden_states,
+                    cond_tokens,
+                    conditioning,
+                    rotary_embedder=self.rotary_embedder,
+                    query_token_count=query_token_count,
+                    use_reentrant=False,
+                )
+            else:
+                hidden_states = block(
+                    hidden_states,
+                    cond_tokens,
+                    conditioning,
+                    rotary_embedder=self.rotary_embedder,
+                    query_token_count=query_token_count,
+                )
         if query_token_count is not None:
             hidden_states = hidden_states[:, :query_token_count]
             
@@ -331,8 +364,14 @@ class DiffusionTrajectoryDecoder(nn.Module):
         num_modes: int,
         proposals: torch.Tensor,
         scenario_tokens: Optional[Any],
+        noise_group: int = 0,
     ) -> torch.Tensor:
         shape = (batch_size, num_modes, self._num_poses, 3)
+        if noise_group > 0 and scenario_tokens is not None:
+            # Group 0 has to stay the deployment draw, so only the extra groups are reseeded. The
+            # seed is a function of (token, group), which makes the comparison set the same on
+            # every epoch -- the samples it decodes to still move with the policy.
+            scenario_tokens = [f"{token}#rwr{noise_group}" for token in scenario_tokens]
         return initial_inference_noise(
             shape=shape,
             device=proposals.device,
@@ -386,26 +425,46 @@ class DiffusionTrajectoryDecoder(nn.Module):
         scenario_tokens: Optional[Any],
     ) -> torch.Tensor:
         """
-        Draw the proposals the reward will be computed on, using the deployment sampler.
+        Draw ``G`` proposal sets with the deployment sampler, ``[batch, G, modes, poses, 3]``.
 
         Runs in eval mode on purpose. The train branch reconstructs a ground-truth-noised sample
         in one step, so its output is not what the simulator will ever be asked to score; and
-        eval mode is also what seeds the initial noise per scenario token, making the target the
-        trajectory this scene actually gets at deployment rather than a fresh draw each epoch.
+        eval mode is also what seeds the initial noise per scenario token, making group 0 exactly
+        the trajectory set this scene gets at deployment.
+
+        Why several groups. The reward has to be turned into a per-mode target, and a mode can
+        only be told "produce that instead" if the alternative came from the same conditioning --
+        here, its own frozen AR anchor. Ranking the 64 modes against each other ranks 64
+        *conditionings*, which no per-mode target can act on: that is what made the first version
+        of this stage a fixed point. Ranking one anchor's G draws against each other is the
+        comparison the target can express.
         """
         was_training = self.training
         self.eval()
         try:
             with torch.no_grad():
-                sampled = self._forward_test_ddim(
-                    proposals,
-                    vlm_hidden_state,
-                    ego_status_feature,
-                    scenario_tokens,
-                )["proposals"]
+                groups = [
+                    self._forward_test_ddim(
+                        proposals,
+                        vlm_hidden_state,
+                        ego_status_feature,
+                        scenario_tokens,
+                        noise_group=group_idx,
+                    )["proposals"]
+                    for group_idx in range(self._rwr_group_size)
+                ]
         finally:
             self.train(was_training)
-        return sampled
+            # Under AMP, autocast caches the fp16 copy it makes of every nn.Linear weight and
+            # reuses it for the rest of the enclosing autocast region. The casts above were made
+            # under no_grad, so the cached copies carry no grad_fn, and the training pass that
+            # follows inherits them -- which silently cut the gradient to all 214 Linear tensors
+            # of this decoder while leaving the 51 norm/embedding ones (not on autocast's cast
+            # list) connected. That is what made runs 1 and 2 no-ops, and what DDP was reporting
+            # as unused parameters. Clearing the cache here forces the training pass to cast
+            # again, with grad.
+            torch.clear_autocast_cache()
+        return torch.stack(groups, dim=1)
 
     def _forward_train_rwr(
         self,
@@ -415,36 +474,47 @@ class DiffusionTrajectoryDecoder(nn.Module):
         ego_status_feature: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """
-        Per-mode denoising loss against the decoder's own samples, ``[batch, num_modes]``.
+        Denoising loss of each mode against each of its own ``G`` samples, ``[batch, G, modes]``.
 
-        Each mode regresses towards *its own* sample rather than towards one shared target, so
-        which sample gets imitated is decided entirely by the reward weights the loss applies on
-        top. That is what keeps the 64 outputs from being pulled onto a single trajectory: the
-        network is conditioned on the AR anchor, the anchors stay frozen and distinct, and no
-        mode is ever given another mode's target.
+        All ``G`` are computed rather than only the best one because which is best depends on the
+        simulator reward, and that is not known until the loss runs -- the selection over ``G``
+        happens there. The timestep and the noise draw are shared across the group so its entries
+        differ only by their target.
+
+        No mode is ever given another mode's sample: the target is always something this anchor
+        produced, so it is inside the delta range the network already emits, and the frozen
+        anchors stay the thing that keeps the 64 outputs distinct.
         """
         if self._num_train_timesteps is None or self.noise_scheduler is None:
             raise RuntimeError("DDIM scheduler is not initialized.")
-        target_normed = self._normalize_target(sampled - proposals).detach()
+        batch_size, group_size, num_modes = sampled.shape[:3]
+        anchors = proposals[:, None].expand(-1, group_size, -1, -1, -1)
+        flat_shape = (batch_size, group_size * num_modes, self._num_poses, 3)
+        anchors_flat = anchors.reshape(flat_shape)
+        target_normed = self._normalize_target(sampled - anchors).detach().reshape(flat_shape)
         # One timestep per scene, broadcast over modes: `_run_dit` embeds a `[batch]` timestep and
         # expands it, so per-mode timesteps would need a wider change for no benefit here.
         timesteps = torch.randint(
             0,
             self._num_train_timesteps,
-            (proposals.shape[0],),
+            (batch_size,),
             device=proposals.device,
             dtype=torch.long,
         )
-        noise = torch.randn_like(target_normed)
+        # The reshape above is group-major, so repeating a per-mode draw `group_size` times gives
+        # every group the same noise for the same mode.
+        noise = torch.randn_like(target_normed[:, :num_modes]).repeat(1, group_size, 1, 1)
         noisy_sample = self.noise_scheduler.add_noise(
             original_samples=target_normed,
             noise=noise,
             timesteps=timesteps,
         )
         pred_noise = self._run_dit(
-            noisy_sample, proposals, timesteps, vlm_hidden_state, ego_status_feature
+            noisy_sample, anchors_flat, timesteps, vlm_hidden_state, ego_status_feature
         )
-        return ((pred_noise - noise) ** 2).mean(dim=(-2, -1))
+        return ((pred_noise - noise) ** 2).mean(dim=(-2, -1)).reshape(
+            batch_size, group_size, num_modes
+        )
 
     def _forward_test_ddim(
         self,
@@ -452,12 +522,15 @@ class DiffusionTrajectoryDecoder(nn.Module):
         vlm_hidden_state: Optional[torch.Tensor],
         ego_status_feature: Optional[torch.Tensor],
         scenario_tokens: Optional[Any],
+        noise_group: int = 0,
     ) -> Dict[str, torch.Tensor]:
         batch_size, num_modes = proposals.shape[:2]
         if self.noise_scheduler is None:
             raise RuntimeError("DDIM scheduler is not initialized.")
         self.noise_scheduler.set_timesteps(self._num_inference_steps, proposals.device)
-        x = self._sample_initial_noise(batch_size, num_modes, proposals, scenario_tokens)
+        x = self._sample_initial_noise(
+            batch_size, num_modes, proposals, scenario_tokens, noise_group=noise_group
+        )
         for timestep_scalar in self.noise_scheduler.timesteps:
             timesteps = timestep_scalar.expand(batch_size).to(proposals.device)
             pred_noise = self._run_dit(x, proposals, timesteps, vlm_hidden_state, ego_status_feature)
@@ -534,10 +607,13 @@ class DiffusionTrajectoryDecoder(nn.Module):
                     proposals, vlm_hidden_state, ego_status_feature, scenario_tokens
                 )
                 return {
-                    # The reward has to be computed on these, so they are what the rest of the
-                    # pipeline sees as the proposals. They carry no gradient by construction --
-                    # the learning signal is `rwr_per_mode_mse`, aligned with them by mode index.
-                    "proposals": sampled,
+                    # Group 0 is the deployment draw, so this stays the proposal set the frozen
+                    # scorer selects from and `train/score` stays the deployed metric. It carries
+                    # no gradient by construction -- the learning signal is `rwr_per_mode_mse`.
+                    "proposals": sampled[:, 0],
+                    # All G, because the reward has to be computed on all of them: the loss ranks
+                    # a mode's own samples against each other to pick its target.
+                    "rwr_group_proposals": sampled,
                     "rwr_per_mode_mse": self._forward_train_rwr(
                         proposals, sampled, vlm_hidden_state, ego_status_feature
                     ),

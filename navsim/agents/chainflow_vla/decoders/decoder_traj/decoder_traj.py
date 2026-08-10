@@ -79,6 +79,7 @@ class TrajectoryDecoder(nn.Module):
         
         if self._use_diffusion_decoder:
             diffusion_aux_list: list = []
+            group_proposals = None
             context_features = {
                 "ar_proposals": proposals.detach(),
                 "vlm_hidden_state": vlm_hidden_state,
@@ -89,7 +90,10 @@ class TrajectoryDecoder(nn.Module):
 
             diff_result = self.diffusion_decoder(context_features, gt_trajectory)
             proposals = diff_result["proposals"]
-            
+            # Stage4 only. Not an aux entry: the loss has to hand these to the simulator, which is
+            # the one place the reward for a mode's alternative samples can come from.
+            group_proposals = diff_result.get("rwr_group_proposals")
+
             aux_keys = (
                 "pred_delta_normed",
                 "target_delta_normed",
@@ -109,5 +113,7 @@ class TrajectoryDecoder(nn.Module):
         }
         if self._use_diffusion_decoder:
             output["diffusion_aux_list"] = diffusion_aux_list
+            if group_proposals is not None:
+                output["rwr_group_proposals"] = group_proposals
 
         return output

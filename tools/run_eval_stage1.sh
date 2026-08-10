@@ -10,7 +10,7 @@ set -euo pipefail
 
 REPO=/data/navsim/ChainFlow-VLA
 PYTHON=/data/conda/envs/chainflow-vla/bin/python
-CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.04_09.18/lightning_logs/version_0/checkpoints/epoch-epoch=23-step-step=51630.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/epoch-epoch=24-step-step=53775.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 
 # The DINOv2 backbone weight in the agent config is a relative path, so the

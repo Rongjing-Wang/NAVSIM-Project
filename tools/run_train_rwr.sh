@@ -3,35 +3,60 @@
 # 94.85 checkpoint.
 #
 # Stage 2 trains this decoder to reconstruct the human trajectory. Here that target is replaced
-# by the decoder's own samples, weighted by the simulator score each one earns. Same denoising
-# loss, different target -- which is what makes it a policy-improvement step. Everything except
-# the diffusion decoder is frozen and in eval mode, including the scorer, which is still run
-# under no_grad so `train/score` reports the deployed metric.
+# by the decoder's own samples: each of the 64 modes draws G trajectories from its own frozen AR
+# anchor and denoises towards the best-rewarded one. Same denoising loss, different target --
+# which is what makes it a policy-improvement step. Everything except the diffusion decoder is
+# frozen and in eval mode, including the scorer, which is still run under no_grad so `train/score`
+# reports the deployed metric.
+#
+# Why the group is one anchor's G draws and not the 64 modes. Run 1 (08.07_14.47, 2 epochs on
+# navtrain) ranked the 64 modes against each other and moved navtest by -0.0002, from 0.948468 to
+# 0.948270. Each mode is conditioned on its own anchor, so ranking the modes ranks 64 different
+# conditionings -- and a per-mode target cannot express "be the other conditioning". Every mode's
+# target was therefore the sample it had just produced, which is a fixed point for any weighting,
+# `rwr_beta` included. (Run 2, 08.08_17.23, fixed that and still moved nothing, because of the
+# autocast bug described further down: 214 of the decoder's 265 tensors never got a gradient in
+# either run. So the fixed-point argument is a design argument, not a measured one.)
 #
 # Why this decoder and not the selector: tools/run_eval_ar_gap.sh on 400 navtest scenes measured
 # it worth +0.028 on the deployed trajectory and +0.004 on the oracle itself, while three
-# selector-side objectives lost (0.9326 / 0.9442 / 0.9460 against 0.9485). Reranking cannot move
-# an oracle; this can.
+# selector-side objectives lost (0.9326 / 0.9442 / 0.9460 against 0.9485). Those three runs are
+# unaffected by the autocast bug -- their checkpoints carry optimizer state for all 4 trained
+# tensors. Reranking cannot move an oracle; this can.
 #
 # Run inside the rlaunch pod (needs the navsimtraincache mount):
 #   bash tools/run_check_rwr_wiring.sh             # do this first, seconds, no GPU
 #   MAX_STEPS=50 bash tools/run_train_rwr.sh       # smoke test, 1 epoch / 50 batches
 #   bash tools/run_train_rwr.sh                    # full run, 2 epochs on navtrain
-#   RWR_BETA=0.05 BASE_LR=2e-5 bash tools/run_train_rwr.sh   # sweep, see knobs below
+#   RWR_GROUP_SIZE=4 bash tools/run_train_rwr.sh   # sweep, see knobs below
 #
 # What to read, in this order. All of these are logged per step, so the smoke test already shows
 # whether the objective is doing anything:
-#   train/best_score           oracle of 64. The stop condition: if this falls below the score
-#                              stage2 already selects (0.964 on the 400-scene diagnostic), the
-#                              pool is collapsing onto something worse than what we had.
-#   train/rwr_mean_score       mean of 64, 0.824 at the start. This is the term the objective is
-#                              supposed to raise, and raising it lifts selection for free.
+#   train/rwr_group_gain       how much the best of G beats the draw deployment gets, averaged
+#                              over all 64 modes. This is the headroom the objective is chasing:
+#                              if it is ~0 the sampler has no variance left to exploit and the
+#                              knob is RWR_GROUP_SIZE, not the learning rate.
+#   train/rwr_improve_frac     fraction of the 64 modes whose G draws are not all tied, i.e. that
+#                              contribute any gradient at all. 0 means the term is inert.
+#   train/rwr_mean_score       mean of the 64 deployed proposals, 0.857 at the start of run 1.
+#                              Raising this lifts selection for free.
+#   train/best_score           oracle of the deployed 64. The stop condition: if this falls below
+#                              the score stage2 already selects (0.964 on the 400-scene
+#                              diagnostic), the pool is collapsing onto something worse.
 #   train/score                score of the proposal the frozen scorer picks -- the deployed
 #                              metric. Can fall while the pool improves, if the scorer starts
 #                              mis-ranking the new distribution. That is what stage 5 would fix.
-#   train/rwr_min_pairwise_l1  closest pair among the 64, in metres. Direct collapse readout.
-#   train/rwr_effective_modes  how many modes the reward weights actually supervise: 1 at
-#                              rwr_beta=0 up to ties, ~7 at 0.05, 64 as it grows.
+#   train/rwr_min_pairwise_l1  closest pair among the deployed 64, in metres. Run 1 sat at 0.07.
+#                              Direct collapse readout.
+#   train/rwr_advantage        raw per-mode weight before the per-scene normalisation, so the
+#                              size of the signal rather than its shape.
+#   train/rwr_safe_frac        mean fraction of the 64 proposals that are safety-perfect. 0.836
+#                              over the whole dumped navtest pool, so a batch far below that is a
+#                              batch of narrow scenes.
+#   train/rwr_scene_weight     that fraction pushed through the 0.80->0.95 ramp: how much of the
+#                              batch is being pushed rather than held. If it sits at ~1 the safety
+#                              guard is inert and the objective is the one that scored 0.9348; if
+#                              it sits near 0 nothing is being improved at all.
 #
 # Validation reports val/score and the sub-metrics but *not* the rwr terms: the eval path has no
 # training branch, so val/loss is identically 0 here. val/score on held-out navtrain scenes is
@@ -46,9 +71,10 @@
 # training branch, so the eval path is bit-identical (check 1 of the wiring check). An untrained
 # stage4 checkpoint therefore reproduces 94.85 exactly, which is the rollback guarantee.
 #
-# Expect roughly 2x stage2's cost per step: each step runs the 12-step DDIM sampler under
-# no_grad to produce the samples the reward is computed on, then a training pass on top. The
-# sampler is not optional -- the reward has to be computed on the distribution deployment sees.
+# Expect roughly 2*G times stage2's cost per step: each step runs the 12-step DDIM sampler G
+# times under no_grad, hands all G*64 samples to the simulator, then does one training pass over
+# the whole group. The simulator call is the dominant term and it is linear in G. At G=2 that is
+# ~7 h/epoch against run 1's ~2.75 h.
 set -euo pipefail
 
 REPO=/data/navsim/ChainFlow-VLA
@@ -69,25 +95,37 @@ GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L | wc -l)}"
 # Defaults live in the agent config (chainflow_vla_stage4_rwr.yaml); these variables only
 # exist to sweep them without editing yaml.
 #
-#   RWR_BETA       temperature on the reward weights, and the collapse control. 0 puts the
-#                  whole gradient on the best sample of each scene: maximum improvement
-#                  pressure, maximum pull towards one behaviour. Raising it flattens the
-#                  weights until every mode merely regresses onto its own output, which is a
-#                  fixed point that learns nothing. Read rwr_effective_modes to see where a
-#                  run actually sits. Start at 0 and raise it only if the pool collapses.
+#   RWR_GROUP_SIZE samples drawn per anchor, 2 in the config, and the knob the objective lives
+#                  or dies on. It is the size of the comparison group the reward ranks, so it
+#                  sets how much improvement is available per step -- read rwr_group_gain. Cost
+#                  is linear in it, mostly in simulator time. Must be >= 2; the decoder raises
+#                  if it is 1, because a single draw is the fixed point run 1 measured.
+#   RWR_BETA       temperature over each anchor's G draws. 0 targets the best-rewarded draw
+#                  (best-of-G / RAFT), which is the strongest improvement pressure available.
+#                  Raising it blends the group's samples until every mode regresses onto its own
+#                  average output, which learns nothing. Start at 0.
 #   RWR_WEIGHT     weight on the term. Every other loss weight is 0, so this only rescales the
 #                  objective and interacts with BASE_LR.
-#   BASE_LR        5e-5 in the config, a quarter of stage2's. The most likely knob to matter:
-#                  the module is warm-started and converged, so this sets how fast the pool
-#                  moves and therefore whether a 2-epoch run is readable.
+#   RWR_SAFE_FRAC_LO / _HI
+#                  the safe-corridor ramp, 0.80/0.95 in the config. safe_frac is the fraction of
+#                  the 64 proposals whose noc/dac/ttc are all perfect; below LO the target is the
+#                  scene's own draw 0 (hold still), above HI it is the best of G (push), linear in
+#                  between. Widen the gap to soften the transition, push both to 0 to recover the
+#                  unweighted best-of-G objective that scored 0.9348.
+#   BASE_LR        5e-5 in the config, a quarter of stage2's. The module is warm-started and
+#                  converged, so this sets how fast the pool moves and therefore whether a
+#                  2-epoch run is readable.
 #   NUM_EPOCHS     single source of truth for Lightning max_epochs and the LR schedule.
 #   VAL_FRACTION   fraction of the 18179 held-out scenes to validate on each epoch. 0.1 is
 #                  ~1800 scenes. Set 0 to skip validation entirely.
 # ---------------------------------------------------------------------------------------
 knobs=""
 add_knob() { if [[ -n "$2" ]]; then knobs="${knobs} $1=$2"; fi; }
+add_knob agent.config.rwr_group_size      "${RWR_GROUP_SIZE:-}"
 add_knob agent.loss.rwr_beta              "${RWR_BETA:-}"
 add_knob agent.loss.rwr_weight            "${RWR_WEIGHT:-}"
+add_knob agent.loss.rwr_safe_frac_lo      "${RWR_SAFE_FRAC_LO:-}"
+add_knob agent.loss.rwr_safe_frac_hi      "${RWR_SAFE_FRAC_HI:-}"
 add_knob agent.lr_args.base_lr            "${BASE_LR:-}"
 add_knob agent.scheduler_args.num_epochs  "${NUM_EPOCHS:-}"
 add_knob trainer.params.limit_val_batches "${VAL_FRACTION:-0.1}"
@@ -130,17 +168,21 @@ fi
 
 overrides="trainer.params.accumulate_grad_batches=${ACCUM}${knobs}"
 
-# Plain `ddp` crashes here at the second optimizer step with "Expected to have finished reduction
-# in the prior iteration", i.e. DDP finds trainable tensors that took no part in the loss. Which
-# ones is not known: every parameter-bearing module in the rwr path is called on every step, and a
-# CPU reproduction of the same loss through a real DDP wrapper (1 rank, 2 ranks, with and without
-# accumulation) gives all 265 diffusion-decoder tensors a gradient. What *is* ruled out is the
-# failure that would matter -- the graph silently disconnecting, which would show as
-# `train/rwr_loss` hitting exactly 0. Measured over 25 steps it stayed in 0.006..0.062.
+# DDP runs with find_unused_parameters off on purpose, as a runtime guard. Runs 1 and 2 both
+# crashed here at the second optimizer step with "Expected to have finished reduction in the prior
+# iteration" and were run with ddp_find_unused_parameters_true to get past it. The unused
+# parameters were real: the no_grad sampler and the training pass share one autocast region, and
+# autocast caches the fp16 copy of every nn.Linear weight, so the copies made under no_grad -- no
+# grad_fn -- were reused by the training pass and the gradient never reached the fp32 parameter.
+# 214 of the decoder's 265 tensors were frozen in place for two full runs while `train/rwr_loss`
+# sat at a healthy 0.03; only the norm and embedding tensors, which autocast does not cast, were
+# training. dit.py clears the cache after sampling now, and check 7 of the wiring check asserts
+# gradient coverage under autocast. Leaving DDP strict means a regression crashes instead of
+# quietly training 19% of the module.
 #
 # log_every_n_steps: Lightning's default of 50 means a short run writes no train/* scalars at all,
 # which makes a smoke test unreadable.
-overrides="${overrides} trainer.params.strategy=ddp_find_unused_parameters_true"
+overrides="${overrides} trainer.params.strategy=ddp"
 overrides="${overrides} +trainer.params.log_every_n_steps=20"
 
 # T_max is sized in dataloader batches while the scheduler steps once per optimizer step, so

@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO=/data/navsim/ChainFlow-VLA
 PYTHON=/data/conda/envs/chainflow-vla/bin/python
-PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.04_09.18/lightning_logs/version_0/checkpoints/last.ckpt
+PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/last.ckpt
 
 # Resume switch. Commented out => fresh run from epoch 0, warm-started from
 # PRETRAIN. Set to a run directory => the newest last.ckpt underneath it is
@@ -28,7 +28,7 @@ PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.04_09.18/l
 #   - dataset_size, num_epochs in the agent config (sets the cosine period)
 # It also finishes the original 40 epochs rather than starting 40 more.
 #
-RESUME_DIR=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36
+# RESUME_DIR=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36
 
 # navtrain VLM cache: 1192 logs matching the navtrain split, leaves hold
 # last_hidden_state [2800, 1536]. The similarly named
