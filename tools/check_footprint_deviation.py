@@ -44,10 +44,28 @@ from navsim.planning.simulation.planner.pdm_planner.utils.pdm_array_representati
 )
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import (
     MultiMetricIndex,
+    StateIndex,
     WeightedMetricIndex,
 )
 
 PROPOSAL_SAMPLING = TrajectorySampling(num_poses=40, interval_length=0.1)
+
+
+def _with_longitudinal_velocity(states: np.ndarray) -> np.ndarray:
+    """`transform_trajectory` zeros velocity (navsim/evaluate/pdm_score.py:44-53) because the LQR
+    and bicycle model never read it -- but the scorer does, so the open-loop states cannot be
+    scored as they come out. TTC skips any pose under `stopped_speed_threshold`
+    (pdm_scorer.py:470) and `get_collision_type` calls a stopped ego not-at-fault
+    (pdm_scorer_utils.py:41), which returns NOC=TTC=1.0 for every proposal regardless of geometry.
+    Recover speed by differencing the poses: the scorer only reads hypot(VELOCITY_X, VELOCITY_Y)
+    projected along HEADING, so a longitudinal scalar is the faithful form.
+    """
+    filled = states.copy()
+    xy = filled[..., StateIndex.POINT]
+    speed = np.linalg.norm(np.gradient(xy, PROPOSAL_SAMPLING.interval_length, axis=-2), axis=-1)
+    filled[..., StateIndex.VELOCITY_X] = speed
+    filled[..., StateIndex.VELOCITY_Y] = 0.0
+    return filled
 
 
 def _score(scorer, states, metric_cache):
@@ -100,6 +118,7 @@ def main(pkl_path: Path, cache_dir: Path, max_tokens: int) -> int:
     noc_levels = [0.0, 0.5, 1.0]
     corner_err = []
     err_by_t = defaultdict(list)
+    worst_corner = (0.0, "", -1)  # (max L2, token, proposal idx) -- for chasing outliers
     flips_by_curv = defaultdict(lambda: [0, 0])
     sel_sim, sel_open = [], []
     n_pairs = 0
@@ -128,7 +147,7 @@ def main(pkl_path: Path, cache_dir: Path, max_tokens: int) -> int:
             simulated_states = simulator.simulate_proposals(trajectory_states, initial_ego_state)
 
             noc_sim, ttc_sim = _score(scorer, simulated_states, metric_cache)
-            noc_open, ttc_open = _score(scorer, trajectory_states, metric_cache)
+            noc_open, ttc_open = _score(scorer, _with_longitudinal_velocity(trajectory_states), metric_cache)
         except Exception as exc:  # a bad cache should not abort a 300-token sweep
             n_failed += 1
             print(f"  [{i}] {token} failed: {type(exc).__name__}: {exc}")
@@ -140,6 +159,8 @@ def main(pkl_path: Path, cache_dir: Path, max_tokens: int) -> int:
         open_corners = state_array_to_coords_array(trajectory_states, scorer._vehicle_parameters)[..., :4, :]
         err = np.linalg.norm(sim_corners - open_corners, axis=-1)  # [n_prop, 41, 4]
         corner_err.append(err.reshape(-1))
+        if err.max() > worst_corner[0]:
+            worst_corner = (float(err.max()), token, int(np.unravel_index(err.argmax(), err.shape)[0]))
         for t in range(err.shape[1]):
             err_by_t[t].append(err[:, t].mean())
 
@@ -174,6 +195,7 @@ def main(pkl_path: Path, cache_dir: Path, max_tokens: int) -> int:
     print()
     print("corner L2, simulated vs open-loop (metres)")
     print(f"  mean {all_err.mean():.3f}   p95 {np.percentile(all_err, 95):.3f}   max {all_err.max():.3f}")
+    print(f"  max at token {worst_corner[1]}, proposal {worst_corner[2]}")
     worst_t = sorted(err_by_t, key=lambda t: -np.mean(err_by_t[t]))[:5]
     print("  worst timesteps: " + ", ".join(f"t={t} ({np.mean(err_by_t[t]):.3f}m)" for t in worst_t))
     print(f"  t<=5 (0.5s) mean {np.mean([np.mean(err_by_t[t]) for t in range(6)]):.3f}m"
