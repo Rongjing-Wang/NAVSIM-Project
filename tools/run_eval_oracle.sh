@@ -15,9 +15,9 @@
 #   bash tools/run_eval_oracle.sh                  # 2000-scene subset
 set -euo pipefail
 
-REPO=/data/navsim/ChainFlow-VLA
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON=/data/conda/envs/chainflow-vla/bin/python
-CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/weights/stage_2/stage2_navtrainval_9485.ckpt}"
+CHECKPOINT="${CHECKPOINT:-${REPO}/weights/stage_2/stage2_navtrainval_9485.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 VLM_CACHE=/mnt/navsimtraincache/navtest_recogdrive_vlm2B_traj_cache_first_forward
 

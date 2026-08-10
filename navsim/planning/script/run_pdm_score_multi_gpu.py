@@ -160,6 +160,9 @@ def _oracle_diagnostic_row(
         "_true_scores": true_scores.astype(np.float32),
         "_proposal_logits": proposal_logits.astype(np.float32),
         "_true_subscores": _sub_scores(proposal_results),
+        # The proposals themselves, so an offline check can re-simulate or re-score them under a
+        # different footprint without a model forward pass.
+        "_proposals": np.asarray(proposals, dtype=np.float32),
     }
 
     if prediction.get("ar_proposals") is not None:

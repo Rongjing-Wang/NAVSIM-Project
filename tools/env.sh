@@ -5,7 +5,7 @@
 # /mnt/tf-mdriver-jfs is a read-only data source -- everything we produce stays
 # on the local /data volume under exp/.
 
-export NAVSIM_DEVKIT_ROOT=/data/navsim/ChainFlow-VLA
+export NAVSIM_DEVKIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 JFS=/mnt/tf-mdriver-jfs
 export OPENSCENE_DATA_ROOT="${JFS}/sdagent-shard-bj-baiducloud/openscene-v1.1"
