@@ -7,17 +7,14 @@
 #   GPUS_PER_NODE=1 bash tools/run_eval_stage2.sh  # single GPU
 #   CHECKPOINT=exp/.../epoch-epoch=39-step-step=86080.ckpt bash tools/run_eval_stage2.sh
 #
-# AGENT must match the config the checkpoint was trained under. A stage3 RL checkpoint needs
-# the stage3 config or the residual head is never built, and the strict load fails with
-# unexpected=4:
-#   CHECKPOINT=exp/.../epoch-epoch=02-step-step=6456.ckpt AGENT=chainflow_vla_stage3_rl \
-#     EXPERIMENT_NAME=navtest_rl_ep2 bash tools/run_eval_stage2.sh
-# rl_residual_bound lives in the model, not in training, so a run that overrode it must pass
-# the same value here via EVAL_EXTRA_OVERRIDES=agent.config.rl_residual_bound=<c>.
+# AGENT must match the config the checkpoint was trained under. A Stage 3 checkpoint carries
+# a head that chainflow_vla_stage2 never builds, so the strict load fails -- eval those with
+#   AGENT=chainflow_vla_stage3_grpo bash tools/run_eval_stage2.sh
 set -euo pipefail
 
-REPO=/data/navsim/ChainFlow-VLA
-PYTHON=/data/conda/envs/chainflow-vla/bin/python
+REPO=/data/navsim/VAR
+PYTHON=/data/conda/envs/VAR/bin/python
+# Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
 CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36/lightning_logs/version_2/checkpoints/epoch-epoch=39-step-step=86040.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 

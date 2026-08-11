@@ -18,7 +18,7 @@ split: trainval
 cache_path: null
 use_cache_without_dataset: false
 force_cache_computation: false
-experiment_name: chainflow_vla
+experiment_name: var
 seed: 2
 validation_run: false
 

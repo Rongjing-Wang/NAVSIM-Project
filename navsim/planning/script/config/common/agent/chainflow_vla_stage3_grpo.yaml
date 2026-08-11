@@ -1,0 +1,232 @@
+# VAR Stage 3: DiffGRPO post-training of the AE on top of a Stage 2 checkpoint.
+#
+# SKELETON. The `grpo:` block below is the design record; no code reads it yet, and
+# ChainFlowVLALoss swallows unknown kwargs through **kwargs, so a run launched with this
+# config today would silently be a plain Stage 2 IL run. tools/run_train_stage3.sh refuses
+# to launch until navsim/agents/chainflow_vla/losses/grpo_loss.py exists.
+_target_: navsim.agents.chainflow_vla.chainflow_vla_agent.ChainFlowVLAAgent
+
+config:
+
+  ####################
+  # Trajectory / proposal config
+  proposal_num: 64 # number of proposals (trajectories)
+  num_poses: 8 # size of the trajectories
+  long_trajectory_additional_poses: 2
+  ref_num: 4 # number of refining steps
+  scorer_ref_num: 4
+  shared_refiner: false
+  num_scene_tokens: 16
+  one_token_per_traj: true
+  full_history_status: false
+
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    time_horizon: 4
+    interval_length: 0.5
+
+  ####################
+  # Stage1: Autoregressive decoder
+  ar_decoder_num_layers: 1
+  ar_bicycle_dt: 0.5
+  scorer_detach_proposals: true
+  pdm_score_detach_proposals: true
+
+  ####################
+  # Stage2: Diffusion decoder
+  use_diffusion_decoder: true
+  # Stage 3 updates the DiT and the scorer only: the VLA is already frozen (its hidden
+  # states come from the cache), and the AR head has to stay frozen because it defines the
+  # 64-proposal group the advantage is computed over. Let it move and the group
+  # distribution drifts under the objective that is measuring it.
+  train_diffusion_decoder_only: true
+  train_scorer: true
+  diffusion_type: "ddim" # optional: flow_matching
+  diffusion_num_layers: 12
+  diffusion_num_heads: 8
+  diffusion_d_ffn: 1024
+  diffusion_delta_scale: 1.0
+  diffusion_eval_noise_seed: 27
+  diffusion_ego_status_dim: 8
+  diffusion_vlm_hidden_dim: 1536
+  diffusion_use_ar_proposal_tokens: false
+  # DDIM-specific
+  ddim_num_train_timesteps: 1000
+  ddim_beta_schedule: "scaled_linear"
+  diffusion_num_inference_steps: 12
+  # Flow-matching-specific
+  flow_matching_num_timestep_buckets: 1000
+  flow_matching_noise_beta_alpha: 1.5
+  flow_matching_noise_beta_beta: 1.0
+  flow_matching_noise_scale: 0.999
+
+  ####################
+  # Stage3: DiffGRPO
+  grpo:
+    enabled: true
+    # The group is the 64 proposals the frozen AR head already emits, so no extra sampling
+    # pass is needed: each proposal gets its residual denoised and scored, giving 64
+    # (trajectory, reward) pairs per scene. Measured spread on navtest is group mean 0.8243
+    # vs oracle 0.9947, so the advantage has variance to work with -- the precondition
+    # ChainFlow's single argmax+bounded-residual output fails.
+    group_source: ar_proposals
+    group_size: ${..proposal_num}
+    # Reward is the true PDM score out of the metric cache, not the learned scorer, so the
+    # objective cannot be gamed by the scorer's own error. Requires a train-split metric
+    # cache carrying pdm_progress.
+    reward: pdm_score
+    # (r - mean(r)) / (std(r) + eps) within a scene. This is the piece the earlier pool-RWR
+    # attempt lacked -- plain exponential reward weighting let the pool contract toward the
+    # safest trajectory and it lost 0.0137 (0.9348 vs 0.9485).
+    advantage_normalize: group
+    advantage_eps: 1.0e-4
+    clip_advantage_lower_quantile: 0.05
+    clip_advantage_upper_quantile: 0.95
+    # PPO ratio clip, applied to the sum of per-denoising-step log-probs.
+    eps_clip: 0.2
+    # KL anchor to the Stage 2 policy: the other half of the RWR failure. Without it
+    # nothing bounds how far the pool may collapse. Reference weights are the frozen Stage 2
+    # checkpoint; tools/run_train_stage3.sh fills this in.
+    kl_coef: 0.02
+    reference_checkpoint: ''
+    # DDIM is deterministic, so a log-prob needs an injected noise floor to be finite.
+    min_sampling_denoising_std: 0.04
+    min_logprob_denoising_std: 0.1
+    randn_clip_value: 5.0
+    denoised_clip_value: 1.0
+    # Late denoising steps move the trajectory least; discount their share of the gradient.
+    gamma_denoising: 0.6
+
+  ####################
+  # VLM feature cache
+  use_vlm_feature_cache: true
+  vlm_feature_cache_path: ""
+  vlm_feature_cache_format: gz
+  vlm_feature_cache_name: internvl_feature
+  vlm_hidden_key: last_hidden_state
+
+  ####################
+  # PDM scoring weights
+  noc: 1.0
+  dac: 1.0
+  ddc: 0.0
+  ttc: 5.0
+  ep: 5.0
+  comfort: 2.0
+
+  ####################
+  # Transformer feature dims
+  tf_d_model: 256 # general feature size of the model
+  tf_d_ffn: 1024 # hidden size of the heads
+
+  ####################
+  # Sensor config
+  cam_f0: [3]
+  cam_l0: [3]
+  cam_l1: []
+  cam_l2: []
+  cam_r0: [3]
+  cam_r1: []
+  cam_r2: []
+  cam_b0: [3]
+  lidar_pc: []
+
+  ####################
+  # Image branch params
+  image_size: [1148, 672] # input image size
+
+  image_backbone:
+    model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+    model_weights: weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors
+    use_lora: true
+    finetune: false
+    lora_rank: 32
+    focus_front_cam: false
+    use_feature_pooling: false
+    compress_fc: false
+
+  ####################
+  # Lidar branch params
+  lidar_min_x: -35
+  lidar_max_x: 35
+  lidar_min_y: -35
+  lidar_max_y: 35
+  lidar_image_size: [518, 518] # input image size
+  lidar_hist_max_per_pixel: 5
+  lidar_max_height: 100.0
+  lidar_split_height: 0.2
+  lidar_use_ground_plane: true
+  lidar_backbone:
+    model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+    model_weights: weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors
+    use_lora: true
+    finetune: false
+    lora_rank: 32
+    in_chans: 2 # 2 if use ground plane, 1 otherwise
+
+  ####################
+  # Scorer / refiner params
+  double_score: false
+  agent_pred: false
+  area_pred: false
+  bev_map: false
+  bev_agent: false
+  refiner_num_heads: 1
+  refiner_ls_values: 0.0
+  scorer_use_serial_vlm_context: false
+  scorer_use_mode_cross_attention: false
+  scorer_mode_cross_attn_heads: null
+
+
+####################
+# Loss weights
+# The AR head and the aux heads are frozen in Stage 3, so their terms only burn compute --
+# zeroed. What is left is the policy-gradient term plus a shrunken IL anchor on the DiT; the
+# KL anchor in `grpo` is the primary leash, the IL term just keeps the first few hundred
+# steps from wandering before the advantage estimate settles.
+loss:
+  _target_: navsim.agents.chainflow_vla.losses.loss.ChainFlowVLALoss
+  trajectory_weight: 0.0
+  inter_weight: 0.0
+  sub_score_weight: 0.0
+  final_score_weight: 1.0
+  pred_ce_weight: 0.0
+  pred_l1_weight: 0.0
+  pred_area_weight: 0.0
+  prev_weight: 0.0
+  agent_class_weight: 0.0
+  agent_box_weight: 0.0
+  bev_semantic_weight: 0.0
+  div_weight: 0.0
+  diffusion_loss_weight: 1.0
+  diffusion_trajectory_loss_weight: 2.0
+  grpo_weight: 1.0
+
+####################
+# Checkpoint
+# Stage 3 starts from the Stage 2 result in full; tools/run_train_stage3.sh sets this.
+# strict=False because the GRPO head does not exist in a Stage 2 checkpoint.
+checkpoint_path: ''
+checkpoint_strict_load: false
+
+####################
+# Optimizer / scheduler
+# RL post-training, not a fresh fit: 2e-4 over 40 epochs was the Stage 2 recipe, and reusing
+# it here would erase the Stage 2 weights before the reward signal could steer anything.
+lr_args:
+  name: AdamW
+  base_lr: 2e-5
+  base_batch_size: 64
+scheduler_args:
+  num_epochs: 4  # single source of truth for Lightning max_epochs + LR scheduler
+  dataset_size: 85000 # for navsim
+
+####################
+# Runtime / training
+batch_size: ${dataloader.params.batch_size}
+num_gpus: 8 # the batchsize is per gpu --> need to update for steps
+# null = follow CHAINFLOW_ENABLE_RAY env (default on for training). PDM eval sets agent.enable_ray=false.
+enable_ray: null
+
+progress_bar: false # default progress bar. if false replace by a console print every N iterations
+console_log_every_n_steps: 100

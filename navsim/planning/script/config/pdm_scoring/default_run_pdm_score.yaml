@@ -11,9 +11,10 @@ defaults:
   - default_common
   - default_evaluation
   - default_scoring_parameters
-  - agent: chainflow_vla
+  - agent: chainflow_vla_stage2
   - _self_
+  # train_test_split_synthetic is commented out in default_common, so there is
+  # nothing to override here.
   - override train_test_split: navtest
-  - override train_test_split_synthetic: none
 
 metric_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/metric_cache # path to metric cache

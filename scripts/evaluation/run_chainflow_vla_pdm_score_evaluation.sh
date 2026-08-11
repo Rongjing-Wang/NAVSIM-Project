@@ -34,7 +34,7 @@ default_eval_output_dir() {
     return 0
   fi
 
-  printf '%s/chainflow_vla/%s/%s/%s' "${exp_root%/}" "${experiment_name}" "${eval_save_name}" "${ckpt_name}"
+  printf '%s/var/%s/%s/%s' "${exp_root%/}" "${experiment_name}" "${eval_save_name}" "${ckpt_name}"
 }
 
 PYTHON_BIN="${PYTHON_BIN:-python}"

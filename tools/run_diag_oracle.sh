@@ -10,13 +10,14 @@
 # Scoring cost per scene is ~30x a normal eval.
 #
 # Run inside the rlaunch pod:
-#   MAX_SCENES=20 bash tools/run_eval_oracle.sh    # smoke test, verify the columns first
-#   MAX_SCENES=0 bash tools/run_eval_oracle.sh     # full navtest (12146 tokens), the real number
-#   bash tools/run_eval_oracle.sh                  # 2000-scene subset
+#   MAX_SCENES=20 bash tools/run_diag_oracle.sh    # smoke test, verify the columns first
+#   MAX_SCENES=0 bash tools/run_diag_oracle.sh     # full navtest (12146 tokens), the real number
+#   bash tools/run_diag_oracle.sh                  # 2000-scene subset
 set -euo pipefail
 
-REPO=/data/navsim/ChainFlow-VLA
-PYTHON=/data/conda/envs/chainflow-vla/bin/python
+REPO=/data/navsim/VAR
+PYTHON=/data/conda/envs/VAR/bin/python
+# Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
 CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/weights/stage_2/stage2_navtrainval_9485.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 VLM_CACHE=/mnt/navsimtraincache/navtest_recogdrive_vlm2B_traj_cache_first_forward

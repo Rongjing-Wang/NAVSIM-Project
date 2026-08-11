@@ -14,7 +14,7 @@ export OPENSCENE_DATA_ROOT=/path/to/openscene-v1.1
 export NUPLAN_MAPS_ROOT=/path/to/maps
 export NAVSIM_EXP_ROOT=/path/to/experiments
 export NAVSIM_METRIC_CACHE_ROOT=/path/to/metric_cache_root
-export PYTHON_BIN=/path/to/miniconda3/envs/chainflow-vla/bin/python
+export PYTHON_BIN=/path/to/miniconda3/envs/VAR/bin/python
 ```
 
 ## Training

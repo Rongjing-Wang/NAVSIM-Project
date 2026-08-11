@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Create the chainflow-vla conda env and install the repo (editable, no deps).
+# Create the VAR conda env and install the repo (editable, no deps).
 # Env lives under /data because / has <15GB free and the torch+cu12 stack needs ~20GB.
 set -euo pipefail
 
-REPO_ROOT="${REPO_ROOT:-/data/navsim/ChainFlow-VLA}"
+REPO_ROOT="${REPO_ROOT:-/data/navsim/VAR}"
 CONDA_EXE_PATH="${CONDA_EXE_PATH:-/data/conda/bin/conda}"
-ENV_PREFIX="${ENV_PREFIX:-/data/conda/envs/chainflow-vla}"
+ENV_PREFIX="${ENV_PREFIX:-/data/conda/envs/VAR}"
 WHEELHOUSE="${WHEELHOUSE:-/data/navsim/wheelhouse}"
 
 export PIP_CACHE_DIR="${PIP_CACHE_DIR:-/data/navsim/pip_cache}"

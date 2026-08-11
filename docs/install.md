@@ -3,9 +3,9 @@
 ## 1. Create Conda Environment
 
 ```bash
-cd /path/to/chainflow-vla
+cd /path/to/VAR
 conda env create -f environment.yml
-conda activate chainflow-vla
+conda activate VAR
 ```
 
 ## 2. Prepare the NAVSIM Dataset

@@ -13,9 +13,12 @@
 # and everything else is warm-started. Checkpoints land in exp/${EXPERIMENT_NAME}/.
 set -euo pipefail
 
-REPO=/data/navsim/ChainFlow-VLA
-PYTHON=/data/conda/envs/chainflow-vla/bin/python
-PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/last.ckpt
+REPO=/data/navsim/VAR
+PYTHON=/data/conda/envs/VAR/bin/python
+# Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
+# Set PRETRAIN= (empty) to train stage2 from scratch -- the other arm of the
+# warm-up ablation, where the AR head and scorer never see a no-VLM phase.
+PRETRAIN="${PRETRAIN:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/last.ckpt}"
 
 # Resume switch. Commented out => fresh run from epoch 0, warm-started from
 # PRETRAIN. Set to a run directory => the newest last.ckpt underneath it is
@@ -28,7 +31,7 @@ PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/l
 #   - dataset_size, num_epochs in the agent config (sets the cosine period)
 # It also finishes the original 40 epochs rather than starting 40 more.
 #
-# RESUME_DIR=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36
+# RESUME_DIR=/data/navsim/VAR/exp/var/train_stage2/08.05_10.36
 
 # navtrain VLM cache: 1192 logs matching the navtrain split, leaves hold
 # last_hidden_state [2800, 1536]. The similarly named
@@ -43,7 +46,7 @@ source tools/env.sh
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-train_stage2}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L | wc -l)}"
 
-# output_dir is ${NAVSIM_EXP_ROOT}/chainflow_vla/<experiment_name>/<experiment_uid>,
+# output_dir is ${NAVSIM_EXP_ROOT}/var/<experiment_name>/<experiment_uid>,
 # and experiment_uid defaults to ${now:%m.%d_%H.%M} -- a fresh directory per
 # launch. Pinning it back onto the run being resumed is what makes the new
 # checkpoints join the old ones. Both halves are read off RESUME_DIR, so the one

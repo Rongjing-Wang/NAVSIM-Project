@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
-# Generate the InternVL hidden-state cache that stage2 requires, for navtest.
+# Stage 1.5: freeze the Stage 1 VLA and dump its last_hidden_state for every
+# scene, so Stage 2 reads files instead of running the VLM 40 times per sample.
 #
 # Run inside the rlaunch pod:
-#   bash tools/run_cache_navtest.sh                 # navtest, ~180 GB
-#   SPLIT=navmini bash tools/run_cache_navtest.sh   # smoke test, a few GB
-#   CACHE_BASE=/mnt/... bash tools/run_cache_navtest.sh   # write elsewhere
+#   SPLIT=navmini bash tools/run_cache_stage15.sh   # smoke test, a few GB
+#   SPLIT=navtest bash tools/run_cache_stage15.sh   # ~180 GB
+#   SPLIT=navtrain bash tools/run_cache_stage15.sh  # ~863 GB
+#   VLM_MODEL=<your stage1 ckpt> SPLIT=navtrain bash tools/run_cache_stage15.sh
 #
-# ~180 GB of output (float32 hidden states, ~15 MB per token x 12146 tokens).
+# Only needed once you train your own VLA. ReCogDrive's released caches already
+# exist for RecogDrive-VLM-2B-original:
+#   /mnt/navsimtraincache/navtrain_cache_traj_original
+#   /mnt/navsimtraincache/navtest_recogdrive_vlm2B_traj_cache_first_forward
+#
+# A cache is only valid for the exact VLM plus prompt/cam_type/patch settings that
+# produced it -- change any of those and every downstream Stage 2 run is invalid.
 set -euo pipefail
 
-REPO=/data/navsim/ChainFlow-VLA
-CONDA_ENV=/data/conda/envs/chainflow-vla
-VLM_MODEL=/data/navsim/ChainFlow-VLA/weights/vlm/ReCogDrive-VLM-2B
+REPO=/data/navsim/VAR
+CONDA_ENV=/data/conda/envs/VAR
+VLM_MODEL="${VLM_MODEL:-/mnt/navsimtraincache/vlm_model/RecogDrive-VLM-2B-original}"
 # Named after the producing VLM: a cache from a different VLM has an identical
 # on-disk layout but incompatible contents, so the name is the only guard.
 # Defaults to /data because the juicefs mount is ro unless the pod was launched
 # with `--set-env JFS_READ_ONLY=false`.
-CACHE_BASE="${CACHE_BASE:-/data/navsim/ChainFlow-VLA/exp/internvl_cache_recogdrive_vlm_2b}"
+CACHE_BASE="${CACHE_BASE:-/data/navsim/VAR/exp/var/cache_stage15}"
 
 cd "${REPO}"
 source tools/env.sh

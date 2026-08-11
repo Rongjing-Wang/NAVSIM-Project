@@ -1,4 +1,4 @@
-name: chainflow-vla
+name: VAR
 channels:
   - conda-forge
 dependencies:

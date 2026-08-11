@@ -12,7 +12,7 @@ defaults:
   - default_evaluation
   - default_scoring_parameters
   - ddp
-  - agent: constant_velocity_agent
+  - agent: chainflow_vla_stage2
   - _self_
   - override train_test_split: navtest
 
