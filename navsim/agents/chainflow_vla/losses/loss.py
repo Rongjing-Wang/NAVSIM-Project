@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional
 
 import torch
 import numpy as np
@@ -62,8 +62,8 @@ class ChainFlowVLALoss(nn.Module):
         rl_safety_guard: bool = True,
         rwr_weight: float = 0.0,
         rwr_beta: float = 0.0,
-        rwr_safe_frac_lo: float = 0.80,
-        rwr_safe_frac_hi: float = 0.95,
+        rwr_select_topk: int = 8,
+        rwr_select_mix: float = 1.0,
         **kwargs,
     ):
         super().__init__()
@@ -98,12 +98,15 @@ class ChainFlowVLALoss(nn.Module):
         self.rl_safety_guard = bool(rl_safety_guard)
         self.rwr_weight = float(rwr_weight)
         self.rwr_beta = float(rwr_beta)
-        # Where the improvement pressure fades out, measured as the fraction of the 64 proposals
-        # that are safety-perfect. Fitted on the run that lost 0.0137: split navtest by this
-        # quantity and the per-scene delta is -0.101 below 0.25, crosses zero at ~0.85, and is
-        # +0.001 above 0.98. 91% of that run's total loss came from the narrowest 21% of scenes.
-        self.rwr_safe_frac_lo = float(rwr_safe_frac_lo)
-        self.rwr_safe_frac_hi = float(rwr_safe_frac_hi)
+        # How many of the 64 modes count as "could be the one that deploys". Ranked, not softmaxed:
+        # over the 12146 dumped navtest pools the gap between the scorer's top two proposals has a
+        # median of 0.0010, so a temperature that isolated the argmax would sit on noise, and every
+        # sane temperature left 24-59 effective modes -- inert. A rank cutoff is invariant to those
+        # gaps. At 8 the mean true score inside the window is 0.9406 against 0.8243 for the whole
+        # pool, and the near-tie band within 0.001 of the top holds 4.9 modes on average, 12 at p90.
+        # rwr_select_mix blends towards uniform; 0 recovers the weighting that scored 0.9402/0.9348.
+        self.rwr_select_topk = int(rwr_select_topk)
+        self.rwr_select_mix = float(rwr_select_mix)
 
     @staticmethod
     def _scalar_zero_like_reference(ref: torch.Tensor) -> torch.Tensor:
@@ -384,12 +387,40 @@ class ChainFlowVLALoss(nn.Module):
         - Over the group, ``rwr_beta`` picks the target. At 0 it is the best-rewarded draw
           (best-of-G / RAFT); raising it blends the group's samples, and in the limit every mode
           regresses onto its own average output, which learns nothing.
-        - Over the modes, the weight is ``max(0, R_best - R_mean)``: how much this anchor's best
-          draw beats its own average. A mode whose ``G`` draws all score the same has nothing to
-          learn and contributes exactly zero gradient, so the term cannot lower itself by
-          disturbing modes that are already at their ceiling. Normalising it per scene is what
-          keeps the loss magnitude comparable across steps, at the cost of not weighting scenes
-          against each other -- read ``rwr_advantage`` for the size of the raw signal.
+        - Over the modes, the weight is ``p_m * max(0, R_best - R_mean)``. The second factor is
+          how much this anchor's best draw beats its own average: a mode whose ``G`` draws all
+          score the same has nothing to learn and contributes exactly zero gradient, so the term
+          cannot lower itself by disturbing modes that are already at their ceiling. The first
+          restricts the gradient to the modes the frozen scorer ranks high enough to actually
+          deploy, and it is what aligns this objective with the metric. Normalising the product per
+          scene keeps the loss magnitude comparable across steps, at the cost of not weighting
+          scenes against each other -- read ``rwr_advantage`` for the size of the raw signal.
+
+        Why the scorer's choice has to be in the weight. The deployed number is the score of the
+        one proposal the frozen scorer selects, not the pool's average or its oracle. Weighting the
+        64 modes by advantage alone spends most of the gradient on modes that will never be
+        deployed, and the oracle diagnostic on the epoch-0 checkpoint of the unweighted run says
+        that is where the loss comes from: navtest fell 0.00828, of which the pool accounts for
+        0.00112 (oracle 0.99466 -> 0.99354) and *selection* for 0.00716, 86%. On the 315 scenes
+        that broke, the pool still held a safe trajectory -- oracle 0.9597, its safety terms
+        0.997/0.981/0.971 -- and the scorer picked something scoring 0.342. Concentrating the
+        gradient on the modes the scorer actually deploys is the one change that makes that
+        failure mode impossible to express: a proposal the scorer will not select gets no
+        gradient, so the objective can no longer improve the pool in a direction selection cannot
+        follow.
+
+        Not the literal form of the same idea. Scoring each draw's *whole pool*, letting the
+        scorer select within it, and ranking the ``G`` pools by their selected score is the direct
+        reading, but the selected mode index differs from draw to draw, so the target for mode 3
+        would be mode 17's sample -- a different anchor conditioning, which is exactly the
+        cross-conditioning that made the first version of this term a fixed point. Weighting by
+        the scorer's ranking keeps every target inside its own conditioning.
+
+        What this cannot do. It reaches the metric only through selection, and RWR did not raise
+        the oracle: the same diagnostic puts the pool contribution at 0.00112. Restoring the
+        baseline's selection quality on the new pool lands at 0.9473, still short of 0.9485, so
+        this has to be combined with something that moves the oracle -- a larger ``G`` is the
+        cheapest candidate, since ``rwr_improve_frac`` only reached 0.34-0.45 at ``G=2``.
 
         ``rwr_group_gain`` is the headroom being chased: how much the best of ``G`` beats the draw
         deployment actually gets. If it is near zero the sampler has no variance left to exploit
@@ -415,15 +446,13 @@ class ChainFlowVLALoss(nn.Module):
                 "rwr_group_gain": zero,
                 "rwr_improve_frac": zero,
                 "rwr_safe_frac": zero,
-                "rwr_scene_weight": zero,
+                "rwr_select_eff_modes": zero,
             }
 
         reward = group_scores.detach().to(per_mode_mse.dtype)
-        num_modes = reward.shape[2]
         with torch.no_grad():
-            safe_frac, scene_weight = self._rwr_scene_weight(
-                scoring.get("target_scores"), reward
-            )
+            safe_frac = self._rwr_safe_frac(scoring.get("target_scores"), reward)
+            select_weights = self._rwr_select_weights(pred.get("pdm_score"), reward)
             centered = reward - reward.amax(dim=1, keepdim=True)
             if self.rwr_beta > 0.0:
                 group_weights = torch.softmax(centered / self.rwr_beta, dim=1)
@@ -434,31 +463,20 @@ class ChainFlowVLALoss(nn.Module):
 
             reward_best = reward.amax(dim=1)
             advantage = (reward_best - reward.mean(dim=1)).clamp_min(0.0)
-            advantage_total = advantage.sum(dim=1, keepdim=True)
-            mode_weights = advantage / advantage_total.clamp_min(1e-8)
+            mode_weights = advantage * select_weights
+            weight_total = mode_weights.sum(dim=1, keepdim=True)
+            mode_weights = mode_weights / weight_total.clamp_min(1e-8)
             # A scene with nothing to win has all-zero weights, so its effective mode count is 0
             # rather than the 1/0 the usual formula would report.
             weight_energy = (mode_weights**2).sum(dim=1)
             effective_modes = torch.where(
-                advantage_total.squeeze(1) > 0.0,
+                weight_total.squeeze(1) > 0.0,
                 1.0 / weight_energy.clamp_min(1e-12),
                 torch.zeros_like(weight_energy),
             )
             group_gain = (reward_best - reward[:, 0]).mean()
             improve_frac = (advantage > 1e-6).to(reward.dtype).mean()
-
-            # Blend both weightings towards "reproduce the draw you already deploy". Over the
-            # group that means draw 0 instead of the best draw; over the modes it means a uniform
-            # weight instead of an advantage-proportional one, because a mode with zero weight
-            # gets no gradient at all and would drift with the shared parameters rather than being
-            # held. Regressing a mode onto its own draw 0 is a fixed point -- measured over a full
-            # 2-epoch run as -0.0002 on navtest -- which is exactly the wanted behaviour here.
-            anchor_group = torch.zeros_like(group_weights)
-            anchor_group[:, 0] = 1.0
-            w_g = scene_weight[:, None, None]
-            group_weights = w_g * group_weights + (1.0 - w_g) * anchor_group
-            w_m = scene_weight[:, None]
-            mode_weights = w_m * mode_weights + (1.0 - w_m) / num_modes
+            select_eff_modes = 1.0 / (select_weights**2).sum(dim=1).clamp_min(1e-12)
 
         selected_mse = (group_weights * per_mode_mse).sum(dim=1)
         rwr_loss = (mode_weights * selected_mse).sum(dim=1).mean()
@@ -472,37 +490,63 @@ class ChainFlowVLALoss(nn.Module):
             "rwr_group_gain": group_gain,
             "rwr_improve_frac": improve_frac,
             "rwr_safe_frac": safe_frac.mean(),
-            "rwr_scene_weight": scene_weight.mean(),
+            "rwr_select_eff_modes": select_eff_modes.mean(),
         }
 
-    def _rwr_scene_weight(
+    def _rwr_select_weights(
+        self,
+        pdm_score: Optional[torch.Tensor],
+        reward: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Which of the 64 modes could be the one that deploys, as a per-scene simplex.
+
+        ``pdm_score`` is the scorer's predicted log PDM score of each deployed proposal and the eval
+        path deploys its argmax, so the modes it ranks highest are the only ones whose improvement
+        can reach the metric. Uniform over the top ``k`` rather than a softmax: measured on the
+        12146 dumped navtest pools, the top-two logit gap is 0.0010 at the median and 0.0078 at p90,
+        so the ordering inside the leading group is noise -- a temperature small enough to isolate
+        the argmax would be fitting that noise, and every temperature large enough not to left
+        24-59 of the 64 modes effectively weighted, which is the objective this replaces. A rank
+        cutoff is invariant to the gaps and still concentrates hard: mean true score 0.9406 inside
+        the top 8 against 0.8243 over the whole pool.
+
+        Mixing towards uniform is variance control, not a hedge. It is detached and the scorer is
+        frozen, so this only reshapes where the decoder's gradient goes.
+        """
+        num_modes = reward.shape[2]
+        uniform = torch.full_like(reward[:, 0], 1.0 / num_modes)
+        if (
+            pdm_score is None
+            or self.rwr_select_mix == 0.0
+            or self.rwr_select_topk >= num_modes
+        ):
+            return uniform
+        k = max(self.rwr_select_topk, 1)
+        logits = pdm_score.detach().to(reward.dtype)[:, :num_modes]
+        topk = logits.topk(k, dim=1).indices
+        probs = torch.zeros_like(uniform).scatter_(1, topk, 1.0 / k)
+        return self.rwr_select_mix * probs + (1.0 - self.rwr_select_mix) * uniform
+
+    def _rwr_safe_frac(
         self,
         target_scores: Optional[torch.Tensor],
         reward: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """
-        How much improvement pressure this scene gets, from how wide its safe corridor is.
+        Fraction of the 64 deployed proposals that are safety-perfect: an empirical corridor width.
 
-        The run that lost 0.0137 earned +0.0041 on the 95.6% of navtest scenes where no safety
-        term changed and lost 0.0176 on the 444 where one broke -- and 92% of those 444 had all
-        three safety terms perfect beforehand, so nothing in the six sub-scores of the deployed
-        proposal marks them. What does mark them is the *pool*: the fraction of the 64 proposals
-        that are safety-perfect is an empirical width of the safe corridor, and the break rate
-        runs from 12.9% in the narrowest quintile to 0.45% in the widest.
-
-        Weighting per scene rather than per sub-metric is deliberate. 83.6% of all 777k scored
-        proposals are safety-perfect, so the safety channels are a constant 1.0 exactly where a
-        decision has to be made, and re-weighting them cannot change which draw wins -- PDMS
-        argmax already gives up a safety term in 1 scene out of 12146.
+        Diagnostic only. It was tried as a per-scene gate on the improvement pressure -- the break
+        rate runs from 12.9% in the narrowest quintile of this quantity to 0.45% in the widest --
+        and the run lost 0.17 of val/score, because holding a scene still was implemented as
+        regressing its modes onto their own draw 0, which is self-distillation on the decoder's own
+        low-diversity samples rather than a fixed point. If a hold term is ever wanted again the
+        target has to come from a frozen copy of the stage2 decoder, not from the live model.
         """
         if target_scores is None:
-            ones = torch.ones(reward.shape[0], device=reward.device, dtype=reward.dtype)
-            return ones, ones
+            return torch.ones_like(reward[:, 0, 0])
         sub = target_scores.detach().to(reward.dtype)[..., list(_RL_SAFETY_CHANNELS)]
-        safe_frac = (sub > 1.0 - 1e-6).all(dim=-1).to(reward.dtype).mean(dim=1)
-        span = max(self.rwr_safe_frac_hi - self.rwr_safe_frac_lo, 1e-6)
-        scene_weight = ((safe_frac - self.rwr_safe_frac_lo) / span).clamp(0.0, 1.0)
-        return safe_frac, scene_weight
+        return (sub > 1.0 - 1e-6).all(dim=-1).to(reward.dtype).mean(dim=1)
 
     @staticmethod
     def _min_pairwise_l1(proposals: torch.Tensor) -> torch.Tensor:

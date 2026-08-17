@@ -46,7 +46,12 @@ class AgentLightningModule(pl.LightningModule):
 
         if type(loss_dict) is dict:
             for key,value in loss_dict.items():
-                self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=True, sync_dist=True)
+                # sync_dist=False: each of these 43 entries otherwise triggers its own DDP
+                # all-reduce per step, measured at 0.29 s of a 2.63 s step, purely to turn a
+                # logged number into a cross-rank mean. Nothing reads these back -- gradients
+                # come from the returned loss and ModelCheckpoint monitors nothing -- so the
+                # only effect is that the logged value is now rank 0's rather than the average.
+                self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=True, sync_dist=False)
             return loss_dict["loss"]
         else:
             return loss_dict

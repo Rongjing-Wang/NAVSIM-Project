@@ -60,7 +60,13 @@ class RotaryEmbedding(nn.Module):
         x: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        seq_len = int(position_ids.max().item()) + 1
+        # position_ids is always a contiguous arange over the query tokens (see
+        # layers/attention.py), so its length is its max plus one and the cache-growth check
+        # needs no device sync. `int(position_ids.max().item())` cost 24 GPU stalls per step,
+        # 0.175 s of a 2.63 s step, to evaluate a condition that is always false: the cache is
+        # built with max_position_embeddings=num_poses and the DiT only ever queries num_poses
+        # tokens.
+        seq_len = position_ids.shape[-1]
         if seq_len > self.max_seq_len_cached:
             self._set_cos_sin_cache(seq_len, x.device)
 

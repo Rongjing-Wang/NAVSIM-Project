@@ -8,7 +8,7 @@ import torch.utils.checkpoint
 
 from navsim.agents.chainflow_vla.layers.attention import Attention
 from navsim.agents.chainflow_vla.layers.timm_layers import Mlp
-from navsim.agents.chainflow_vla.utils import pylogger
+from navsim.agents.chainflow_vla.utils import forward_timing, pylogger
 from navsim.agents.chainflow_vla.utils.embeddings import RotaryEmbedding, SinusoidalTimestepEmbedding
 from navsim.agents.chainflow_vla.utils.sampling import FlowMatchingTimeSampler, initial_inference_noise
 from navsim.agents.chainflow_vla.utils.utils import ARProposalEncoder, WaypointActionEncoder
@@ -67,6 +67,7 @@ class DiTBlock(nn.Module):
         conditioning: torch.Tensor,
         rotary_embedder: Optional[nn.Module] = None,
         query_token_count: Optional[int] = None,
+        cond_repeat: int = 1,
     ) -> torch.Tensor:
         mod_params = self.adaLN_modulation(conditioning)
         shift1, scale1, gate1, shift2, scale2, gate2, shift3, scale3, gate3 = mod_params.chunk(9, dim=-1)
@@ -83,12 +84,22 @@ class DiTBlock(nn.Module):
         if self.has_cross_attn:
             if query_token_count is None or query_token_count >= x.shape[1]:
                 h = self.modulate(self.norm2(x), shift2, scale2)
-                h = self.cross_attn(h, encoder_hidden_states=cond_tokens, rotary_embedder=rotary_embedder)
+                h = self.cross_attn(
+                    h,
+                    encoder_hidden_states=cond_tokens,
+                    rotary_embedder=rotary_embedder,
+                    context_repeat=cond_repeat,
+                )
                 x = x + gate2 * h
             else:
                 x_query = x[:, :query_token_count]
                 h = self.modulate(self.norm2(x_query), shift2, scale2)
-                h = self.cross_attn(h, encoder_hidden_states=cond_tokens, rotary_embedder=rotary_embedder)
+                h = self.cross_attn(
+                    h,
+                    encoder_hidden_states=cond_tokens,
+                    rotary_embedder=rotary_embedder,
+                    context_repeat=cond_repeat,
+                )
                 x = torch.cat((x_query + gate2 * h, x[:, query_token_count:]), dim=1)
 
         h = self.modulate(self.norm3(x), shift3, scale3)
@@ -165,6 +176,7 @@ class DiffusionTrajectoryDecoder(nn.Module):
         # Off by default so stage2 is bit-identical; stage4 needs it because G draws multiply the
         # mode dimension and the 12 blocks' cross-attention activations no longer fit.
         self._grad_checkpointing = bool(getattr(config, "diffusion_grad_checkpointing", False))
+        self._shape_logged = False
 
         self.action_encoder = WaypointActionEncoder(action_dim=3, hidden_size=self._d_model)
         self.traj_output_proj = nn.Linear(self._d_model, 3)
@@ -290,44 +302,57 @@ class DiffusionTrajectoryDecoder(nn.Module):
         vlm_tokens = self.vlm_feature_encoder(vlm_hidden_state.detach().float())
         
         conditioning = self._expand_by_mode(conditioning + ego_condition, num_modes)
-        cond_tokens = self._expand_by_mode(vlm_tokens, num_modes)
         vlm_pooled = self._expand_by_mode(vlm_tokens.mean(dim=1), num_modes)
+        # `vlm_tokens` stays unexpanded: the cross-attention context does not depend on the mode,
+        # so the blocks take `cond_repeat` and fold the modes into the query axis instead. Expanding
+        # here would make every block project the same context `num_modes` times over.
         
         timesteps_flat = timesteps[:, None].expand(-1, num_modes).reshape(batch_size * num_modes) ##
         hidden_states = self._init_noise(noisy_sample, vlm_pooled, timesteps_flat)
+        forward_timing.mark("dit_cond")
+        if forward_timing.ENABLED and not self._shape_logged:
+            self._shape_logged = True
+            log.info(
+                "DIT_SHAPE query=%s cond=%s shared across %s modes",
+                tuple(hidden_states.shape),
+                tuple(vlm_tokens.shape),
+                num_modes,
+            )
         
         query_token_count = None
         if self._use_ar_proposal_tokens:
             hidden_states = self._append_ar_proposal_tokens(hidden_states, proposals)
             query_token_count = self._num_poses
-        # Recomputing each block in backward instead of storing its internals. The cross-attention
-        # context is the VLM's 1408 tokens expanded per mode, so `to_k`/`to_v` alone are ~0.5 GiB
-        # per block at G=2 (batch 6 x 128 modes), and 12 blocks of that does not fit in 80 GiB.
-        # Only the block boundaries survive, which are 1408/16 times smaller. The sampler runs
-        # under no_grad and is unaffected.
+        # Recomputing each block in backward instead of storing its internals. Far less pressing
+        # now that the keys are projected once per sample rather than once per mode, but the block
+        # boundaries are still the smallest thing to keep. The sampler runs under no_grad and is
+        # unaffected.
         use_checkpointing = self._grad_checkpointing and torch.is_grad_enabled()
         for block in self.blocks:
             if use_checkpointing:
                 hidden_states = torch.utils.checkpoint.checkpoint(
                     block,
                     hidden_states,
-                    cond_tokens,
+                    vlm_tokens,
                     conditioning,
                     rotary_embedder=self.rotary_embedder,
                     query_token_count=query_token_count,
+                    cond_repeat=num_modes,
                     use_reentrant=False,
                 )
             else:
                 hidden_states = block(
                     hidden_states,
-                    cond_tokens,
+                    vlm_tokens,
                     conditioning,
                     rotary_embedder=self.rotary_embedder,
                     query_token_count=query_token_count,
+                    cond_repeat=num_modes,
                 )
         if query_token_count is not None:
             hidden_states = hidden_states[:, :query_token_count]
-            
+
+        forward_timing.mark("dit_blocks")
         shift, scale = self.final_adaLN(conditioning).chunk(2, dim=-1)
         hidden_states = DiTBlock.modulate(
             self.final_norm(hidden_states), shift.unsqueeze(1), scale.unsqueeze(1)

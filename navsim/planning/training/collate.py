@@ -8,6 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, default_collate
 
 from navsim.agents.abstract_agent import AbstractAgent
+from navsim.planning.utils.cpu_budget import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,30 @@ def chainflow_vla_collate_fn_for_agent(agent: AbstractAgent) -> Optional[Callabl
     return chainflow_vla_collate_fn
 
 
+def _resolve_num_workers(requested: Any, num_gpus: int) -> int:
+    """Splits the pod's cores between the dataloader and the Ray PDM scorer.
+
+    The two compete for the same CPU budget, and this trains on pods from 48 to 128 cores, so a
+    fixed count is wrong somewhere: too many workers starve the scorer (which blocks the step), too
+    few starve the GPU.
+    """
+    if requested is not None:
+        return int(requested)
+
+    cores_per_rank = max(1, available_cpu_count() // max(1, num_gpus))
+    # A worker delivers ~2.9 samples/s against a rank's ~2.3/s demand, so half the rank's cores
+    # keeps prefetch ahead of the GPU while leaving the rest to the scorer.
+    workers = max(2, min(10, cores_per_rank // 2))
+    logger.info(
+        "DataLoader num_workers=%s (derived: %s usable cores / %s ranks = %s per rank)",
+        workers,
+        available_cpu_count(),
+        num_gpus,
+        cores_per_rank,
+    )
+    return workers
+
+
 def build_train_val_dataloaders(
     train_data: torch.utils.data.Dataset,
     val_data: torch.utils.data.Dataset,
@@ -153,6 +178,9 @@ def build_train_val_dataloaders(
         raise TypeError("cfg.dataloader.params must resolve to a dict.")
 
     dataloader_params = dict(params)
+    dataloader_params["num_workers"] = _resolve_num_workers(
+        params.get("num_workers"), int(cfg.trainer.params.devices)
+    )
     collate_fn = chainflow_vla_collate_fn_for_agent(agent)
     if collate_fn is not None:
         dataloader_params["collate_fn"] = collate_fn

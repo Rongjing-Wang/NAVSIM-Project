@@ -19,6 +19,9 @@ export PYTHON_BIN=/path/to/miniconda3/envs/chainflow-vla/bin/python
 
 ## Training
 
+See [training_speedup.md](training_speedup.md) for the GPU scorer and the DiT change behind the current step
+time, and for how to verify they leave the score untouched.
+
 Cache train metrics for pdm score calculation:
 
 ```

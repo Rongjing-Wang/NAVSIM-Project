@@ -3,7 +3,7 @@ from typing import Any, Dict, Optional
 import torch
 import torch.nn as nn
 
-from navsim.agents.chainflow_vla.utils import pylogger
+from navsim.agents.chainflow_vla.utils import forward_timing, pylogger
 
 from navsim.agents.chainflow_vla.layers.transformer import TransformerLayer
 from navsim.agents.chainflow_vla.decoders.decoder_traj.ar import AutoregressiveTrajectoryDecoder
@@ -76,7 +76,8 @@ class TrajectoryDecoder(nn.Module):
             proposals = self.ar_decoders[i + 1](tokens, scene_features, ego_status_last)
             proposal_list.append(proposals)
         proposals = proposal_list[-1]
-        
+        forward_timing.mark("ar_refine")
+
         if self._use_diffusion_decoder:
             diffusion_aux_list: list = []
             group_proposals = None
@@ -89,6 +90,7 @@ class TrajectoryDecoder(nn.Module):
             gt_trajectory = (targets or {}).get("trajectory") if self.training else None
 
             diff_result = self.diffusion_decoder(context_features, gt_trajectory)
+            forward_timing.mark("diffusion")
             proposals = diff_result["proposals"]
             # Stage4 only. Not an aux entry: the loss has to hand these to the simulator, which is
             # the one place the reward for a mode's alternative samples can come from.

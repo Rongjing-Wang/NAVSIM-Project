@@ -11,20 +11,19 @@ import copy
 
 import numpy as np
 import numpy.typing as npt
+import shapely
 from shapely import Point, creation
 
 from nuplan.common.actor_state.state_representation import StateSE2
 from nuplan.common.actor_state.tracked_objects_types import AGENT_TYPES
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters, get_pacifica_parameters
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer
-from nuplan.planning.metrics.utils.collision_utils import CollisionType
-from nuplan.planning.simulation.observation.idm.utils import is_agent_ahead, is_agent_behind
+from nuplan.planning.simulation.observation.idm.utils import is_track_stopped
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 
 from navsim.planning.simulation.planner.pdm_planner.observation.pdm_observation import PDMObservation
 from navsim.planning.simulation.planner.pdm_planner.observation.pdm_occupancy_map import PDMDrivableMap
 from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_comfort_metrics import ego_is_comfortable
-from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer_utils import get_collision_type
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_path import PDMPath
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_array_representation import (
     coords_array_to_polygon_array,
@@ -155,10 +154,13 @@ class PDMScorer:
 
         # 2. weighted metrics
         self._calculate_progress()
+        # `except BaseException` is exactly what the original bare `except:` caught. Any torch port
+        # has to reproduce this TTC = 2.0 fallback, so record how often (and why) it fires.
         try:
             self._calculate_ttc()
-        except:
+        except BaseException as exc:
             self._weighted_metrics[WeightedMetricIndex.TTC] = 2.0
+            _log_ttc_fallback(exc)
         self._calculate_is_comfortable()
         self.pdm_progress = pdm_progress
 
@@ -318,51 +320,100 @@ class PDMScorer:
             for proposal_idx in range(self._num_proposals)
         }
 
+        # Same shape as _calculate_ttc: gather the intersecting pairs in visit order, decide them all
+        # with array ops, and leave only the collided-token bookkeeping in a loop. `get_collision_type`
+        # was 23 of this method's 30 ms over 408 calls, and it is a speed test, a stopped-track test,
+        # a relative angle and one front-bumper LineString intersection -- all batchable.
+        pair_proposals: List[npt.NDArray[np.int64]] = []
+        pair_times: List[npt.NDArray[np.int64]] = []
+        pair_geometries: List[object] = []
+        pair_tokens: List[str] = []
+
         for time_idx in range(self.proposal_sampling.num_poses + 1):
-            ego_polygons = self._ego_polygons[:, time_idx]
-            intersecting = self._observation[time_idx].query(ego_polygons, predicate="intersects")
-
-            if len(intersecting) == 0:
+            occupancy_map = self._observation[time_idx]
+            intersecting = occupancy_map.query(
+                self._ego_polygons[:, time_idx], predicate="intersects"
+            )
+            if intersecting.shape[-1] == 0:
                 continue
+            pair_proposals.append(intersecting[0])
+            pair_times.append(np.full(intersecting.shape[-1], time_idx, dtype=np.int64))
+            for geometry_idx in intersecting[1]:
+                pair_geometries.append(occupancy_map._geometries[geometry_idx])
+                pair_tokens.append(occupancy_map.tokens[geometry_idx])
 
-            for proposal_idx, geometry_idx in zip(intersecting[0], intersecting[1]):
-                token = self._observation[time_idx].tokens[geometry_idx]
-                if (self._observation.red_light_token in token) or (
-                        token in self.proposal_collided_track_ids[proposal_idx]):
-                    continue
+        if pair_tokens:
+            n_pairs = len(pair_tokens)
+            proposal_idcs = np.concatenate(pair_proposals)
+            time_idcs = np.concatenate(pair_times)
+            agent_polygons = np.asarray(pair_geometries, dtype=object)
+            states = self._states[proposal_idcs, time_idcs]
 
-                ego_in_multiple_lanes_or_nondrivable_area = (
-                        self._ego_areas[proposal_idx, time_idx, EgoAreaIndex.MULTIPLE_LANES]
-                        or self._ego_areas[proposal_idx, time_idx, EgoAreaIndex.NON_DRIVABLE_AREA]
-                )
+            # get_collision_type's own default, which the call site never overrode. It is not
+            # self._config.stopped_speed_threshold, and the two are free to differ.
+            is_ego_stopped = (
+                np.hypot(states[:, StateIndex.VELOCITY_X], states[:, StateIndex.VELOCITY_Y]) <= 5e-02
+            )
 
+            # These two depend on the tracked object alone, so they are per-token constants.
+            stopped_by_token, is_agent_by_token = {}, {}
+            for token in set(pair_tokens):
                 tracked_object = self._observation.unique_objects[token]
+                stopped_by_token[token] = is_track_stopped(tracked_object)
+                is_agent_by_token[token] = tracked_object.tracked_object_type in AGENT_TYPES
+            is_track_stopped_flags = np.array([stopped_by_token[t] for t in pair_tokens])
 
-                # classify collision
-                collision_type: CollisionType = get_collision_type(
-                    self._states[proposal_idx, time_idx],
-                    self._ego_polygons[proposal_idx, time_idx],
-                    tracked_object,
-                    self._observation[time_idx][token],
+            centroids = shapely.get_coordinates(shapely.centroid(agent_polygons))
+            delta = centroids - states[:, :2]
+            unit = delta / np.linalg.norm(delta, axis=-1)[:, None]
+            heading = states[:, 2]
+            relative_angle = np.arccos(np.cos(heading) * unit[:, 0] + np.sin(heading) * unit[:, 1])
+            is_behind = relative_angle > np.deg2rad(150)
+
+            # The front-bumper test is the last `elif`, so it only ran for pairs that reached it.
+            # `exterior.coords[0]` and `[3]` are FRONT_LEFT and FRONT_RIGHT of the closed ring; read
+            # them back out of GEOS rather than from _ego_coords so they are the polygon's own values.
+            hits_front_bumper = np.zeros(n_pairs, dtype=np.bool_)
+            reaches_front_test = np.flatnonzero(~is_ego_stopped & ~is_track_stopped_flags & ~is_behind)
+            if len(reaches_front_test):
+                ring = shapely.get_coordinates(
+                    self._ego_polygons[proposal_idcs[reaches_front_test], time_idcs[reaches_front_test]]
+                ).reshape(len(reaches_front_test), 5, 2)
+                hits_front_bumper[reaches_front_test] = shapely.intersects(
+                    creation.linestrings(ring[:, [0, 3]]), agent_polygons[reaches_front_test]
                 )
-                collisions_at_stopped_track_or_active_front: bool = collision_type in [
-                    CollisionType.ACTIVE_FRONT_COLLISION,
-                    CollisionType.STOPPED_TRACK_COLLISION,
-                ]
-                collision_at_lateral: bool = collision_type == CollisionType.ACTIVE_LATERAL_COLLISION
 
-                # 1. at fault collision
-                if collisions_at_stopped_track_or_active_front or (
-                        ego_in_multiple_lanes_or_nondrivable_area and collision_at_lateral
-                ):
-                    no_at_fault_collision_score = 0.0 if tracked_object.tracked_object_type in AGENT_TYPES else 0.5
+            is_active = ~is_ego_stopped & ~is_track_stopped_flags & ~is_behind
+            collisions_at_stopped_track_or_active_front = (~is_ego_stopped & is_track_stopped_flags) | (
+                is_active & hits_front_bumper
+            )
+            collision_at_lateral = is_active & ~hits_front_bumper
+
+            ego_in_multiple_lanes_or_nondrivable_area = (
+                self._ego_areas[proposal_idcs, time_idcs, EgoAreaIndex.MULTIPLE_LANES]
+                | self._ego_areas[proposal_idcs, time_idcs, EgoAreaIndex.NON_DRIVABLE_AREA]
+            )
+            is_at_fault = collisions_at_stopped_track_or_active_front | (
+                ego_in_multiple_lanes_or_nondrivable_area & collision_at_lateral
+            )
+            is_red_light = np.array(
+                [self._observation.red_light_token in token for token in pair_tokens]
+            )
+
+            for pair_idx, token in enumerate(pair_tokens):
+                proposal_idx = proposal_idcs[pair_idx]
+                if is_red_light[pair_idx] or token in self.proposal_collided_track_ids[proposal_idx]:
+                    continue
+                if is_at_fault[pair_idx]:
+                    no_at_fault_collision_score = 0.0 if is_agent_by_token[token] else 0.5
                     no_collision_scores[proposal_idx] = np.minimum(
                         no_collision_scores[proposal_idx], no_at_fault_collision_score
                     )
-                    self._collision_time_idcs[proposal_idx] = min(time_idx, self._collision_time_idcs[proposal_idx])
+                    self._collision_time_idcs[proposal_idx] = min(
+                        time_idcs[pair_idx], self._collision_time_idcs[proposal_idx]
+                    )
                     self.proposal_fault_collided_track_ids[proposal_idx].append(token)
-
-                else:  # 2. no at fault collision
+                else:
                     self.proposal_collided_track_ids[proposal_idx].append(token)
 
         self._multi_metrics[MultiMetricIndex.NO_COLLISION] = no_collision_scores
@@ -476,50 +527,87 @@ class PDMScorer:
 
         polygons = creation.polygons(coords_exterior_time_steps)
 
-        # check collision for each proposal and projection
+        # Collect every intersecting (proposal, time, agent) triple first, in exactly the order the
+        # nested loops used to visit them, then decide all of them with array ops. The per-pair body
+        # was 76 of this method's 113 ms -- `is_agent_ahead` alone was 24 ms over 2030 calls, and it
+        # is four lines of arithmetic. Only the collided-token state machine below stays a loop,
+        # because whether a pair is even evaluated depends on what earlier pairs appended.
+        pair_proposals: List[npt.NDArray[np.int64]] = []
+        pair_times: List[npt.NDArray[np.int64]] = []
+        pair_geometries: List[object] = []
+        pair_tokens: List[str] = []
+
         for time_idx in range(self.proposal_sampling.num_poses + 1):
             for step_idx, future_time_idx in enumerate(future_time_idcs):
                 current_time_idx = time_idx + future_time_idx
-                polygons_at_time_step = polygons[:, time_idx, step_idx]
-                intersecting = self._observation[current_time_idx].query(polygons_at_time_step, predicate="intersects")
-
-                if len(intersecting) == 0:
+                occupancy_map = self._observation[current_time_idx]
+                intersecting = occupancy_map.query(
+                    polygons[:, time_idx, step_idx], predicate="intersects"
+                )
+                if intersecting.shape[-1] == 0:
                     continue
+                pair_proposals.append(intersecting[0])
+                pair_times.append(np.full(intersecting.shape[-1], time_idx, dtype=np.int64))
+                for geometry_idx in intersecting[1]:
+                    pair_geometries.append(occupancy_map._geometries[geometry_idx])
+                    pair_tokens.append(occupancy_map.tokens[geometry_idx])
 
-                for proposal_idx, geometry_idx in zip(intersecting[0], intersecting[1]):
-                    token = self._observation[current_time_idx].tokens[geometry_idx]
-                    if (
-                            (self._observation.red_light_token in token)
-                            or (token in self.temp_collided_track_ids[proposal_idx])
-                            or (speeds[proposal_idx, time_idx] < self._config.stopped_speed_threshold)
-                    ):
-                        continue
+        if pair_tokens:
+            proposal_idcs = np.concatenate(pair_proposals)
+            time_idcs = np.concatenate(pair_times)
 
-                    ego_in_multiple_lanes_or_nondrivable_area = (
-                            self._ego_areas[proposal_idx, time_idx, EgoAreaIndex.MULTIPLE_LANES]
-                            or self._ego_areas[proposal_idx, time_idx, EgoAreaIndex.NON_DRIVABLE_AREA]
+            ego_states = self._states[proposal_idcs, time_idcs, StateIndex.STATE_SE2]
+            centroids = shapely.get_coordinates(
+                shapely.centroid(np.asarray(pair_geometries, dtype=object))
+            )
+
+            # get_agent_relative_angle, vectorized. It reads only the agent's position, never its
+            # heading, so the StateSE2 wrappers and the unique_objects heading lookup are dead.
+            delta = centroids - ego_states[:, :2]
+            unit = delta / np.linalg.norm(delta, axis=-1)[:, None]
+            heading = ego_states[:, 2]
+            relative_angle = np.arccos(np.cos(heading) * unit[:, 0] + np.sin(heading) * unit[:, 1])
+            is_ahead = relative_angle < np.deg2rad(30)
+            is_behind = relative_angle > np.deg2rad(150)
+
+            in_multiple_lanes_or_nondrivable_area = (
+                self._ego_areas[proposal_idcs, time_idcs, EgoAreaIndex.MULTIPLE_LANES]
+                | self._ego_areas[proposal_idcs, time_idcs, EgoAreaIndex.NON_DRIVABLE_AREA]
+            )
+
+            # `is_in_layer` is behind a short-circuiting `or`, so it ran ~29 times per sample, not
+            # 2030. Evaluating it eagerly would cost 180 ms; restrict it to the same pairs and
+            # memoize per (proposal, time), which it is a pure function of.
+            in_intersection = np.zeros(len(pair_tokens), dtype=np.bool_)
+            intersection_cache: dict = {}
+            for pair_idx in np.flatnonzero(~is_ahead & ~in_multiple_lanes_or_nondrivable_area):
+                key = (proposal_idcs[pair_idx], time_idcs[pair_idx])
+                if key not in intersection_cache:
+                    ego_rear_axle = StateSE2(*ego_states[pair_idx])
+                    intersection_cache[key] = self._drivable_area_map.is_in_layer(
+                        ego_rear_axle.point, layer=SemanticMapLayer.INTERSECTION
                     )
-                    ego_rear_axle: StateSE2 = StateSE2(*self._states[proposal_idx, time_idx, StateIndex.STATE_SE2])
+                in_intersection[pair_idx] = intersection_cache[key]
 
-                    centroid = self._observation[current_time_idx][token].centroid
-                    track_heading = self._observation.unique_objects[token].box.center.heading
-                    track_state = StateSE2(centroid.x, centroid.y, track_heading)
-                    # TODO: fix ego_area for intersection
-                    if is_agent_ahead(ego_rear_axle, track_state) or (
-                            (
-                                    ego_in_multiple_lanes_or_nondrivable_area
-                                    or self._drivable_area_map.is_in_layer(
-                                ego_rear_axle.point, layer=SemanticMapLayer.INTERSECTION
-                            )
-                            )
-                            and not is_agent_behind(ego_rear_axle, track_state)
-                    ):
-                        ttc_scores[proposal_idx] = np.minimum(ttc_scores[proposal_idx], 0.0)
-                        self._ttc_time_idcs[proposal_idx] = min(time_idx, self._ttc_time_idcs[proposal_idx])
+            is_ttc_infraction = is_ahead | (
+                (in_multiple_lanes_or_nondrivable_area | in_intersection) & ~is_behind
+            )
+            is_skipped = np.array(
+                [self._observation.red_light_token in token for token in pair_tokens]
+            ) | (speeds[proposal_idcs, time_idcs] < self._config.stopped_speed_threshold)
 
-                        self.ttc_collided_track_ids[proposal_idx].append(token)
-                    else:
-                        self.temp_collided_track_ids[proposal_idx].append(token)
+            for pair_idx, token in enumerate(pair_tokens):
+                proposal_idx = proposal_idcs[pair_idx]
+                if is_skipped[pair_idx] or token in self.temp_collided_track_ids[proposal_idx]:
+                    continue
+                if is_ttc_infraction[pair_idx]:
+                    ttc_scores[proposal_idx] = np.minimum(ttc_scores[proposal_idx], 0.0)
+                    self._ttc_time_idcs[proposal_idx] = min(
+                        time_idcs[pair_idx], self._ttc_time_idcs[proposal_idx]
+                    )
+                    self.ttc_collided_track_ids[proposal_idx].append(token)
+                else:
+                    self.temp_collided_track_ids[proposal_idx].append(token)
 
         self._weighted_metrics[WeightedMetricIndex.TTC] = ttc_scores
 
@@ -539,8 +627,11 @@ import torch
 from navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator import PDMSimulator
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 import lzma
+import os
 import pickle
-from navsim.evaluate.pdm_score import transform_trajectory, get_trajectory_as_array
+import time
+from pathlib import Path
+from navsim.evaluate.pdm_score import transform_trajectories_as_array
 from navsim.common.dataclasses import Trajectory
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import (
     MultiMetricIndex,
@@ -559,26 +650,65 @@ def get_scores(args):
     return [get_sub_score(a["token"],a["poses"],a["test"]) for a in args]
 
 
+# Standalone profiling put a sample at 500 ms (lzma 35 / transform 119 / simulate 78 / score 268),
+# but training implies ~800 ms. That benchmark re-read the same 6 metric caches, so its lzma phase
+# was served from page cache while training touches a different token every step over JuiceFS.
+# These timers run inside the Ray worker, which has no route to the driver's log (log_to_driver is
+# False), so each worker appends to its own file for tools/parse_score_phases.py.
+_PHASE_LOG = None
+
+
+def _phase_log_handle():
+    global _PHASE_LOG
+    if _PHASE_LOG is None:
+        directory = Path(os.getenv("CHAINFLOW_SCORE_PHASE_LOG", "/tmp/navsim_score_phases"))
+        directory.mkdir(parents=True, exist_ok=True)
+        _PHASE_LOG = open(directory / f"{os.getpid()}.csv", "a", buffering=1)
+    return _PHASE_LOG
+
+
+def _log_ttc_fallback(exc: BaseException) -> None:
+    """Records a TTC = 2.0 fallback. Its own file so tools/parse_score_phases.py keeps parsing."""
+    if not os.getenv("CHAINFLOW_SCORE_PHASE_TIMING"):
+        return
+    directory = Path(os.getenv("CHAINFLOW_SCORE_PHASE_LOG", "/tmp/navsim_score_phases"))
+    directory.mkdir(parents=True, exist_ok=True)
+    with open(directory / f"ttc_fallback_{os.getpid()}.csv", "a", buffering=1) as handle:
+        handle.write(f"{type(exc).__name__},{str(exc)[:120]!r}\n")
+
+
 def get_sub_score( metric_cache,poses,test):
+    phases = {} if os.getenv("CHAINFLOW_SCORE_PHASE_TIMING") else None
+    if phases is not None:
+        clock = time.perf_counter()
 
     with lzma.open(metric_cache, "rb") as f:
         metric_cache = pickle.load(f)
 
+    if phases is not None:
+        phases["lzma"] = time.perf_counter() - clock
+        clock = time.perf_counter()
+
     initial_ego_state = metric_cache.ego_state
 
-    trajectory_states = []
+    # Trajectory only for its default sampling and its shape assertion; the call below is a batched,
+    # bit-identical replacement for the per-proposal transform_trajectory loop.
+    trajectory_states = transform_trajectories_as_array(
+        np.asarray(poses),
+        initial_ego_state,
+        Trajectory(np.asarray(poses[0])).trajectory_sampling,
+        simulator.proposal_sampling,
+    )
 
-    for model_trajectory in poses:
-        pred_trajectory = transform_trajectory(Trajectory(model_trajectory), initial_ego_state)
-
-        pred_states = get_trajectory_as_array(pred_trajectory, simulator.proposal_sampling,
-                                              initial_ego_state.time_point)
-
-        trajectory_states.append(pred_states)
-
-    trajectory_states = np.stack(trajectory_states, axis=0)
+    if phases is not None:
+        phases["transform"] = time.perf_counter() - clock
+        clock = time.perf_counter()
 
     simulated_states = simulator.simulate_proposals(trajectory_states, initial_ego_state)#32,41,11
+
+    if phases is not None:
+        phases["simulate"] = time.perf_counter() - clock
+        clock = time.perf_counter()
 
     final_scores=scorer.score_proposals(
         simulated_states,
@@ -588,6 +718,12 @@ def get_sub_score( metric_cache,poses,test):
         metric_cache.drivable_area_map,
         metric_cache.pdm_progress
     )
+
+    if phases is not None:
+        phases["score"] = time.perf_counter() - clock
+        _phase_log_handle().write(
+            "{lzma:.4f},{transform:.4f},{simulate:.4f},{score:.4f},{n}\n".format(n=len(poses), **phases)
+        )
 
     num_col=2
 
@@ -648,3 +784,70 @@ def get_sub_score( metric_cache,poses,test):
         key_agent_corners=key_agent_corners.dot(mat)
 
     return scores,key_agent_corners,key_agent_labels,ego_areas
+
+
+def get_score_inputs(args):
+    """CPU half of the torch backend: everything up to, but not including, the geometry.
+
+    ``simulate`` stays here on purpose. Its cost is real (116 ms of the 329 ms sample) but
+    ``batch_lqr_utils`` leans on ``np.linalg.pinv``, and LAPACK and cuSOLVER do not agree bit for
+    bit; 40 Euler steps amplify that. So the Ray fan-out is still what parallelizes it, and only the
+    geometry moves to the device.
+
+    Returns dense arrays only -- unlike the decoded metric cache, whose STRtrees and Polygons cost
+    42 ms a sample to re-serialize. ``progress`` and ``comfort`` are computed here too: they are
+    shapely and scipy calls that never reach the device, so leaving them next to the geometry would
+    put them in the driver's serial per-sample loop instead of in parallel across samples.
+    """
+    from navsim.agents.chainflow_vla.utils.pdm_score_bundle import build_score_bundle_arrays
+    from navsim.agents.chainflow_vla.utils.pdm_score_torch import PDMScorerTorch
+
+    scorer = PDMScorerTorch(simulator.proposal_sampling)
+    outputs = []
+    for arg in args:
+        phases = {} if os.getenv("CHAINFLOW_SCORE_PHASE_TIMING") else None
+        if phases is not None:
+            clock = time.perf_counter()
+
+        with lzma.open(arg["token"], "rb") as handle:
+            metric_cache = pickle.load(handle)
+
+        if phases is not None:
+            phases["lzma"] = time.perf_counter() - clock
+            clock = time.perf_counter()
+
+        poses = np.asarray(arg["poses"])
+        trajectory_states = transform_trajectories_as_array(
+            poses,
+            metric_cache.ego_state,
+            Trajectory(np.asarray(poses[0])).trajectory_sampling,
+            simulator.proposal_sampling,
+        )
+
+        if phases is not None:
+            phases["transform"] = time.perf_counter() - clock
+            clock = time.perf_counter()
+
+        simulated_states = simulator.simulate_proposals(trajectory_states, metric_cache.ego_state)
+
+        if phases is not None:
+            phases["simulate"] = time.perf_counter() - clock
+            clock = time.perf_counter()
+
+        arrays = build_score_bundle_arrays(metric_cache)
+        centerline = getattr(metric_cache.centerline, "linestring", metric_cache.centerline)
+        host = scorer.host_metrics(simulated_states, centerline)
+
+        if phases is not None:
+            # Written into the "score" column so tools/parse_score_phases.py keeps parsing, but on
+            # this path it is the bundle build plus the two host-side metrics -- the geometry itself
+            # happens on the device.
+            phases["score"] = time.perf_counter() - clock
+            _phase_log_handle().write(
+                "{lzma:.4f},{transform:.4f},{simulate:.4f},{score:.4f},{n}\n".format(
+                    n=len(poses), **phases
+                )
+            )
+
+        outputs.append((simulated_states, arrays, host))
+    return outputs

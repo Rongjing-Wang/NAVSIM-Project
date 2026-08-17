@@ -20,7 +20,9 @@ them wrong is silent, and two of them have already cost a full run:
    the single simulator call needs, the weights are non-negative and normalised, and a mode whose
    G draws all tie contributes exactly zero. Non-negativity is not cosmetic: a signed advantage
    would ask the network to *maximise* the denoising MSE on below-average samples, which is
-   unbounded.
+   unbounded. The gradient also has to stay inside the modes the frozen scorer would deploy:
+   the deployed number is the score of the one proposal it selects, and on the epoch-0 checkpoint
+   of the unweighted objective 86% of the 0.00828 navtest loss was selection, not the pool.
 4. Only the diffusion decoder is trainable, and the AR anchors in particular are frozen --
    they are what keeps the 64 outputs distinct, and they are the conditioning each group is
    drawn from.
@@ -246,12 +248,67 @@ def check_weights(stage4_config, agent_config) -> None:
     print(f"  loss when every draw ties: {flat_out['rwr_loss'].item():.3e}  (must be 0)")
     assert flat_out["rwr_loss"].item() == 0.0
 
-    # The safe-corridor ramp. It decides the target per scene: a pool whose proposals are all
-    # safety-perfect gets pushed towards the best of G, a pool where nothing is safe gets held on
-    # its own draw 0. Held has to mean *held*, not "no gradient" -- a mode with zero weight drifts
-    # with the shared parameters instead of staying put, which is why the narrow end is a uniform
-    # weight onto draw 0 rather than an empty one.
-    def scene_weight_case(perfect_modes: int):
+    # The selection weighting. The deployed number is the score of the one proposal the frozen
+    # scorer selects, so a mode the scorer ranks outside its top-k must not receive gradient no
+    # matter how much its own group says it could improve. Two modes with an identical advantage,
+    # one inside the scorer's window and one outside it: the objective has to follow the scorer.
+    topk = int(loss_kwargs["rwr_select_topk"])
+    inside, outside = 7, 23
+    two = torch.full((BATCH, group_size, num_modes), 0.80)
+    two[:, 1, inside] = 0.99
+    two[:, 1, outside] = 0.99
+    # Rank the modes so that `inside` is the scorer's top pick and `outside` is last. The gaps are
+    # deliberately at the 0.001 scale the real scorer shows, to prove the cutoff is a rank and not
+    # a threshold.
+    pdm_score = torch.zeros(BATCH, num_modes)
+    pdm_score[:, :] = -0.001 * torch.arange(num_modes).float()
+    pdm_score[:, inside] = 0.0
+    pdm_score[:, 0] = -0.0005
+    pdm_score[:, outside] = -1.0
+
+    def select_case(mix: float):
+        module = ChainFlowVLALoss(**{**loss_kwargs, "rwr_beta": 0.0, "rwr_select_mix": mix})
+        per_mode_mse.grad = None
+        graded = {"final_scores": two[:, 0], "rwr_group_scores": two}
+        bundle = module._rwr_loss_bundle(
+            {**pred, "pdm_score": pdm_score}, graded, torch.zeros(())
+        )
+        bundle["rwr_loss"].backward()
+        return bundle, per_mode_mse.grad * BATCH
+
+    on, on_w = select_case(1.0)
+    off, off_w = select_case(0.0)
+    w_in = on_w[:, 1, inside].mean().item()
+    w_out = on_w[:, 1, outside].mean().item()
+    print(f"  two modes tie on advantage; the scorer ranks {inside} first and {outside} last")
+    print(f"  weight inside the scorer's top-{topk}:  {w_in:.4f}")
+    print(f"  weight outside it: {w_out:.3e}  (must be 0)")
+    print(f"  select_eff_modes, weighting on:  {on['rwr_select_eff_modes'].item():.3f}"
+          f"  (topk is {topk})")
+    print(f"  select_eff_modes, weighting off: {off['rwr_select_eff_modes'].item():.3f}"
+          f"  (uniform is {num_modes})")
+    print(f"  mix=0 splits the two modes evenly: "
+          f"{off_w[:, 1, inside].mean().item():.4f} / {off_w[:, 1, outside].mean().item():.4f}")
+    assert on_w.min() >= 0.0
+    assert torch.allclose(on_w.sum(dim=(1, 2)), torch.ones(BATCH), atol=1e-6)
+    assert w_out == 0.0, "a mode the scorer will never deploy is still being trained"
+    assert abs(w_in - 1.0) < 1e-6, "the whole weight must land on the one deployable advantaged mode"
+    # The advantage gate still has to veto: a mode whose draws tie gets nothing even though it is
+    # inside the scorer's window, or the term starts pulling modes already at their ceiling.
+    keep = torch.ones(num_modes, dtype=torch.bool)
+    keep[inside] = keep[outside] = False
+    assert on_w.sum(dim=1)[:, keep].abs().max() == 0.0, \
+        "selection weighting overrode the advantage gate"
+    assert abs(on["rwr_select_eff_modes"].item() - topk) < 1e-3, \
+        "the selection weight is not uniform over the scorer's top-k"
+    assert abs(off["rwr_select_eff_modes"].item() - num_modes) < 1e-3, \
+        "rwr_select_mix=0 must fall back to a uniform selection weight"
+    assert torch.allclose(off_w[:, 1, inside], off_w[:, 1, outside], atol=1e-6), \
+        "rwr_select_mix=0 does not recover the pure-advantage weighting"
+
+    # safe_frac stayed as a diagnostic after gating on it lost 0.17 of val/score. It still has to
+    # report the corridor width, because it is what marks the scenes that break.
+    def safe_frac_case(perfect_modes: int):
         target_scores = torch.zeros(BATCH, num_modes, 7)
         target_scores[:, :perfect_modes, :] = 1.0
         graded = {
@@ -264,30 +321,14 @@ def check_weights(stage4_config, agent_config) -> None:
         bundle["rwr_loss"].backward()
         return bundle, per_mode_mse.grad * BATCH
 
-    wide, wide_w = scene_weight_case(num_modes)
-    narrow, narrow_w = scene_weight_case(0)
-    half, half_w = scene_weight_case(round(0.875 * num_modes))
-    print(f"  scene weight, every proposal safe: {wide['rwr_scene_weight'].item():.3f}"
-          f"  (safe_frac {wide['rwr_safe_frac'].item():.3f})")
-    print(f"  scene weight, no proposal safe: {narrow['rwr_scene_weight'].item():.3f}"
-          f"  (safe_frac {narrow['rwr_safe_frac'].item():.3f})")
-    print(f"  scene weight, 87.5% safe: {half['rwr_scene_weight'].item():.3f}")
-    print(f"  wide: weight on the rewarded draw of mode {winner}: "
-          f"{wide_w[:, 1, winner].mean().item():.4f}")
-    print(f"  narrow: weight on the rewarded draw of mode {winner}: "
-          f"{narrow_w[:, 1, winner].mean().item():.3e}  (must be 0)")
-    print(f"  narrow: weight on draw 0, per mode: {narrow_w[:, 0].mean().item():.4f}"
-          f"  (uniform is {1.0 / num_modes:.4f})")
-    assert abs(wide["rwr_scene_weight"].item() - 1.0) < 1e-6
-    assert narrow["rwr_scene_weight"].item() == 0.0
-    assert abs(half["rwr_scene_weight"].item() - 0.5) < 1e-3, "the ramp is not linear in safe_frac"
-    # A safe pool must behave exactly like the unweighted objective, or the guard is not a guard
-    # but a rescaling of everything.
-    assert torch.allclose(wide_w, weights, atol=1e-6)
-    assert narrow_w[:, 1].abs().max() == 0.0, "a narrow scene is still being pushed off draw 0"
-    assert torch.allclose(narrow_w[:, 0], torch.full_like(narrow_w[:, 0], 1.0 / num_modes),
-                          atol=1e-6), "a narrow scene must hold every mode, not just the rewarded"
-    assert torch.allclose(narrow_w.sum(dim=(1, 2)), torch.ones(BATCH), atol=1e-6)
+    wide, wide_w = safe_frac_case(num_modes)
+    narrow, _ = safe_frac_case(0)
+    print(f"  safe_frac, every proposal safe: {wide['rwr_safe_frac'].item():.3f}")
+    print(f"  safe_frac, no proposal safe:    {narrow['rwr_safe_frac'].item():.3f}")
+    assert abs(wide["rwr_safe_frac"].item() - 1.0) < 1e-6
+    assert narrow["rwr_safe_frac"].item() == 0.0
+    # And it must stay a readout: knowing the corridor width cannot change a single weight.
+    assert torch.allclose(wide_w, weights, atol=1e-6), "safe_frac is still steering the objective"
 
     # The collapse readout has to actually read collapse.
     collapsed = dict(pred)

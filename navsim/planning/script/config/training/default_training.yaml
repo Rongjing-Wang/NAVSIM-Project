@@ -25,7 +25,11 @@ validation_run: false
 dataloader:
   params:
     batch_size: 6
-    num_workers: 10
+    # null => derived from the pod's cpuset at startup, see collate.build_train_val_dataloaders.
+    # A fixed count cannot be right for both pod shapes this trains on: the dataloader and the
+    # Ray PDM scorer draw from the same cores, and 10 workers per rank starved the scorer they
+    # were meant to feed (scoring blocked 1.17 s of a 2.63 s step waiting for CPU).
+    num_workers: null
     pin_memory: false
     prefetch_factor: 2
 

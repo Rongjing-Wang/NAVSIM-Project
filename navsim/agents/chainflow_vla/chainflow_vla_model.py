@@ -3,7 +3,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from navsim.agents.chainflow_vla.utils import pylogger
+from navsim.agents.chainflow_vla.utils import forward_timing, pylogger
 
 from .decoders.decoder_score.score import ScoreDecoder
 from .decoders.decoder_traj import TrajectoryDecoder
@@ -51,6 +51,7 @@ class ChainFlowVLAModel(nn.Module):
             getattr(config, "rl_residual_only", True)
         )
         self._rwr_enabled = bool(getattr(config, "rwr_enabled", False))
+        self._shape_logged = False
 
         self._configure_trainable_parameters()
         # Lightning >= 2.2 deliberately no longer calls LightningModule.train() at the start
@@ -210,6 +211,17 @@ class ChainFlowVLAModel(nn.Module):
 
             scene_tokens = self.scene_embeds.repeat(batch_size, 1, 1, 1)
             image_scene_tokens = self.image_backbone(img, scene_tokens)
+            forward_timing.mark("backbone")
+            if forward_timing.ENABLED and not self._shape_logged:
+                self._shape_logged = True
+                patch = self.image_backbone.patch_size
+                log.info(
+                    "FORWARD_SHAPE images=%s patches/image=%s kept/image=%s -> %s",
+                    img.shape[0] * img.shape[1],
+                    (img.shape[-2] // patch) * (img.shape[-1] // patch),
+                    self._config.num_scene_tokens,
+                    tuple(image_scene_tokens.shape),
+                )
             log.debug(f"Backbone image - {image_scene_tokens.shape}")
             scene_features.append(image_scene_tokens)
 
@@ -235,7 +247,10 @@ class ChainFlowVLAModel(nn.Module):
         features: Dict[str, torch.Tensor],
         targets: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
+        forward_timing.mark("start")
+
         encoded_features = self.scene_encoder(features)
+        forward_timing.mark("encoder_rest")
         output = self.trajectory_decoder(
             ego_token=encoded_features["ego_token"],
             scene_features=encoded_features["scene_features"],
@@ -244,8 +259,10 @@ class ChainFlowVLAModel(nn.Module):
             scenario_token=features.get("scenario_token"),
             targets=targets,
         )
+        forward_timing.mark("traj_decoder")
 
         if self.training and not self._train_scorer:
+            forward_timing.report()
             proposals = output["proposals"]
             # The scorer is frozen, but reward-weighted regression still needs its choice: the
             # deployed metric is the score of the *selected* proposal, so a run that lifts the
@@ -289,6 +306,8 @@ class ChainFlowVLAModel(nn.Module):
             vlm_hidden_state=features.get("vlm_hidden_state"),
         )
         output.update(score_output)
+        forward_timing.mark("score_decoder")
+        forward_timing.report()
 
         pdm_score = score_output["pdm_score"]
         selected_idx = torch.argmax(pdm_score, dim=1)

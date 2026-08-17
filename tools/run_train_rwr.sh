@@ -52,11 +52,14 @@
 #                              size of the signal rather than its shape.
 #   train/rwr_safe_frac        mean fraction of the 64 proposals that are safety-perfect. 0.836
 #                              over the whole dumped navtest pool, so a batch far below that is a
-#                              batch of narrow scenes.
-#   train/rwr_scene_weight     that fraction pushed through the 0.80->0.95 ramp: how much of the
-#                              batch is being pushed rather than held. If it sits at ~1 the safety
-#                              guard is inert and the objective is the one that scored 0.9348; if
-#                              it sits near 0 nothing is being improved at all.
+#                              batch of narrow scenes. Diagnostic only now -- gating the objective
+#                              on it lost 0.17 of val/score, because "hold this scene still" was
+#                              implemented as regressing its modes onto their own draw 0, which is
+#                              self-distillation on the decoder's own low-diversity samples.
+#   train/rwr_select_eff_modes how many of the 64 modes the selection weighting trains, before the
+#                              advantage gate. Should read RWR_SELECT_TOPK exactly at MIX=1; 64
+#                              means the weighting is inert and this is the objective that scored
+#                              0.9348. This is the knob's direct readout.
 #
 # Validation reports val/score and the sub-metrics but *not* the rwr terms: the eval path has no
 # training branch, so val/loss is identically 0 here. val/score on held-out navtrain scenes is
@@ -106,12 +109,15 @@ GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L | wc -l)}"
 #                  average output, which learns nothing. Start at 0.
 #   RWR_WEIGHT     weight on the term. Every other loss weight is 0, so this only rescales the
 #                  objective and interacts with BASE_LR.
-#   RWR_SAFE_FRAC_LO / _HI
-#                  the safe-corridor ramp, 0.80/0.95 in the config. safe_frac is the fraction of
-#                  the 64 proposals whose noc/dac/ttc are all perfect; below LO the target is the
-#                  scene's own draw 0 (hold still), above HI it is the best of G (push), linear in
-#                  between. Widen the gap to soften the transition, push both to 0 to recover the
-#                  unweighted best-of-G objective that scored 0.9348.
+#   RWR_SELECT_TOPK / RWR_SELECT_MIX
+#                  the selection weighting, 8/1.0 in the config, and the change this stage now
+#                  turns on. Only the TOPK modes the frozen scorer ranks highest get gradient,
+#                  because the deployed number is the score of the one proposal it selects. A rank
+#                  cutoff rather than a temperature: the scorer's top-two logit gap is 0.0010 at
+#                  the median over the dumped navtest pools, so any softmax is either fitting that
+#                  noise or leaving 24-59 modes weighted. MIX blends towards uniform and MIX=0
+#                  recovers the pure-advantage weighting that scored 0.9402 after 1 epoch and
+#                  0.9348 after 2. Read rwr_select_eff_modes.
 #   BASE_LR        5e-5 in the config, a quarter of stage2's. The module is warm-started and
 #                  converged, so this sets how fast the pool moves and therefore whether a
 #                  2-epoch run is readable.
@@ -124,8 +130,8 @@ add_knob() { if [[ -n "$2" ]]; then knobs="${knobs} $1=$2"; fi; }
 add_knob agent.config.rwr_group_size      "${RWR_GROUP_SIZE:-}"
 add_knob agent.loss.rwr_beta              "${RWR_BETA:-}"
 add_knob agent.loss.rwr_weight            "${RWR_WEIGHT:-}"
-add_knob agent.loss.rwr_safe_frac_lo      "${RWR_SAFE_FRAC_LO:-}"
-add_knob agent.loss.rwr_safe_frac_hi      "${RWR_SAFE_FRAC_HI:-}"
+add_knob agent.loss.rwr_select_topk       "${RWR_SELECT_TOPK:-}"
+add_knob agent.loss.rwr_select_mix        "${RWR_SELECT_MIX:-}"
 add_knob agent.lr_args.base_lr            "${BASE_LR:-}"
 add_knob agent.scheduler_args.num_epochs  "${NUM_EPOCHS:-}"
 add_knob trainer.params.limit_val_batches "${VAL_FRACTION:-0.1}"

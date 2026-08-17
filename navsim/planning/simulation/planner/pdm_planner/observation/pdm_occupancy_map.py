@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Tuple, Type
 
 import numpy as np
 import numpy.typing as npt
+import shapely
 import shapely.vectorized
 from shapely.strtree import STRtree
 from shapely.geometry import Point
@@ -207,9 +208,27 @@ class PDMDrivableMap(PDMOccupancyMap):
         input_shape = points.shape[:-1]
         flattened_points = points.reshape(-1, 2)
 
+        # Bounding-box prefilter. A point inside a polygon always lies within that polygon's
+        # bounds, so this can only drop non-hits -- the result stays bit-identical to testing every
+        # pair. It keeps ~2.4% of the 164 x 13120 pairs a scored sample would otherwise test.
+        # Prefiltering the *points* is what pays off here; prefiltering the polygons via the
+        # str-tree does not, because `shapely.vectorized.contains` builds a GEOS prepared geometry
+        # per polygon and a tree query throws that edge index away.
+        bounds = shapely.bounds(np.asarray(self._geometries, dtype=object))
+        candidates = (
+            (flattened_points[None, :, 0] >= bounds[:, 0, None])
+            & (flattened_points[None, :, 1] >= bounds[:, 1, None])
+            & (flattened_points[None, :, 0] <= bounds[:, 2, None])
+            & (flattened_points[None, :, 1] <= bounds[:, 3, None])
+        )
+
         output = np.zeros((len(self._geometries), len(flattened_points)), dtype=bool)
         for i, polygon in enumerate(self._geometries):
-            output[i] = shapely.vectorized.contains(polygon, flattened_points[:, 0], flattened_points[:, 1])
+            keep = candidates[i]
+            if not keep.any():
+                continue
+            subset = flattened_points[keep]
+            output[i, keep] = shapely.vectorized.contains(polygon, subset[:, 0], subset[:, 1])
 
         output_shape = (len(self._geometries),) + input_shape
         return output.reshape(output_shape)

@@ -30,6 +30,10 @@
 #                              deployed metric. The scorer is run under no_grad to expose it.
 #   train/rwr_min_pairwise_l1  closest pair among the deployed 64. The direct collapse readout.
 #   train/rwr_advantage        raw size of the per-mode weight before normalisation.
+#   train/rwr_select_eff_modes how many of the 64 modes the selection weighting trains, before the
+#                              advantage gate. Should read rwr_select_topk exactly at mix=1; 64
+#                              means the weighting is inert and this is the objective that scored
+#                              0.9348.
 defaults:
   - chainflow_vla_stage2
   - _self_
@@ -78,21 +82,27 @@ loss:
   # blends the group until every mode regresses onto its own average output, which is a fixed
   # point and learns nothing. Start at 0.
   rwr_beta: 0.0
-  # Where the improvement pressure ramps in, measured as the fraction of the 64 proposals whose
-  # noc/dac/ttc are all perfect -- an empirical width of the scene's safe corridor. Below `lo` the
-  # target is the scene's own draw 0 (hold still), above `hi` it is the best of G (push), linear in
-  # between.
+  # Restrict the mode weighting to the modes the frozen scorer ranks high enough to deploy. The
+  # deployed number is the score of the one proposal it selects, so every other mode is spending
+  # gradient on a trajectory that never ships.
   #
-  # Fitted on the run that lost 0.0137. That run earned +0.0041 on the 95.6% of navtest scenes
-  # where no safety term changed and lost 0.0176 on the 444 where one broke, and 92% of those 444
-  # had perfect safety beforehand -- nothing in the deployed proposal's own sub-scores marks them.
-  # safe_frac does: the break rate runs 12.9% in the narrowest quintile down to 0.45% in the
-  # widest, 91% of the total damage sits in the narrowest 21% of scenes, and the widest 33% is
-  # already net positive. Replaying the real per-scene deltas through candidate shapes, this ramp
-  # scored best among the ones that keep most of the gradient (61% of it), and the per-scene sign
-  # flip lands at safe_frac ~= 0.85, inside the ramp.
-  rwr_safe_frac_lo: 0.80
-  rwr_safe_frac_hi: 0.95
+  # This is the fix for what the oracle diagnostic found on the unweighted run's epoch-0
+  # checkpoint. navtest fell 0.00828, of which the pool explains 0.00112 (oracle 0.99466 ->
+  # 0.99354) and selection explains 0.00716 -- 86%. On the 315 scenes that broke, the pool still
+  # held a safe trajectory (oracle 0.9597, safety 0.997/0.981/0.971) and the scorer picked
+  # something scoring 0.342. Restricting the gradient to the deployable modes makes that
+  # unrepresentable. It does not raise the oracle, so pair it with a larger G.
+  #
+  # topk: a rank cutoff, not a temperature. On the 12146 dumped navtest pools the gap between the
+  # scorer's top two proposals is 0.0010 at the median and 0.0078 at p90, so the ordering inside
+  # the leading group is noise: a temperature small enough to isolate the argmax fits that noise,
+  # and every temperature large enough not to left 24-59 of the 64 modes effectively weighted,
+  # which is the objective this replaces. At 8 the mean true score inside the window is 0.9406
+  # against 0.8243 over the whole pool, and the band within 0.001 of the top holds 4.9 modes on
+  # average (12 at p90), so 8 covers the near-ties without diluting into the pool.
+  # mix: blends towards uniform. 0 recovers the weighting that scored 0.9402 (1 epoch) / 0.9348 (2).
+  rwr_select_topk: 8
+  rwr_select_mix: 1.0
 
 ####################
 # Optimizer / scheduler: the decoder is 12 DiT layers, and each step now runs the 12-step sampler

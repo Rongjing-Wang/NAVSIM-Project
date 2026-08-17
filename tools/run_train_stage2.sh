@@ -6,6 +6,9 @@
 #   MAX_STEPS=50 bash tools/run_train_stage2.sh    # smoke test, 1 epoch / 50 batches
 #   GPUS_PER_NODE=2 bash tools/run_train_stage2.sh # override GPU count
 #
+# Scoring runs on the GPU by default. Set CHAINFLOW_SCORE_BACKEND=ray to fall back to
+# the shapely/Ray path, which is ~0.65 s/step slower and produces bit-identical scores.
+#
 # To resume an interrupted run, uncomment RESUME_DIR below and point it at the run
 # directory. Leave it commented out to train from epoch 0.
 #
@@ -15,7 +18,7 @@ set -euo pipefail
 
 REPO=/data/navsim/ChainFlow-VLA
 PYTHON=/data/conda/envs/chainflow-vla/bin/python
-PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/last.ckpt
+PRETRAIN=/data/navsim/ChainFlow-VLA/weights/stage_1/stage1_navtrainval_9405.ckpt
 
 # Resume switch. Commented out => fresh run from epoch 0, warm-started from
 # PRETRAIN. Set to a run directory => the newest last.ckpt underneath it is
@@ -28,7 +31,7 @@ PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/l
 #   - dataset_size, num_epochs in the agent config (sets the cosine period)
 # It also finishes the original 40 epochs rather than starting 40 more.
 #
-# RESUME_DIR=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36
+# RESUME_DIR="${RESUME_DIR-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.10_09.44}"
 
 # navtrain VLM cache: 1192 logs matching the navtrain split, leaves hold
 # last_hidden_state [2800, 1536]. The similarly named
@@ -110,6 +113,7 @@ fi
 
 PYTHON_BIN="${PYTHON}" \
 AGENT=chainflow_vla_stage2 \
+CHAINFLOW_SCORE_BACKEND="${CHAINFLOW_SCORE_BACKEND:-torch_cuda}" \
 TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtrainval}" \
 TRAIN_PRETRAIN_CKPT_PATH="${PRETRAIN}" \
 TRAIN_RESUME_CKPT_PATH="${RESUME_CKPT}" \
