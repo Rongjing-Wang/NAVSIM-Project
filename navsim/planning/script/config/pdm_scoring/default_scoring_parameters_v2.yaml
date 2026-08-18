@@ -1,0 +1,43 @@
+proposal_sampling:
+  _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+  _convert_: 'all'
+  num_poses: 40
+  interval_length: 0.1
+
+simulator:
+  _target_: navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator.PDMSimulator
+  _convert_: 'all'
+  proposal_sampling: ${proposal_sampling}
+
+scorer:
+  _target_: navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer_v2.PDMScorerV2
+  _convert_: 'all'
+  proposal_sampling: ${proposal_sampling}
+  config:
+    _target_: navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer_v2.PDMScorerConfig
+    _convert_: 'all'
+    # EPDMS weighted metric weights, sum 16
+    progress_weight: 5.0
+    ttc_weight: 5.0
+    lane_keeping_weight: 2.0
+    history_comfort_weight: 2.0
+    two_frame_extended_comfort_weight: 2.0
+
+    # thresholds
+    driving_direction_horizon: 1.0  # [s] (driving direction)
+    driving_direction_compliance_threshold: 2.0  # [m] (driving direction)
+    driving_direction_violation_threshold: 6.0  # [m] (driving direction)
+    stopped_speed_threshold: 5e-03  # [m/s] (ttc)
+    future_collision_horizon_window: 1.0  # [s] (ttc)
+    progress_distance_threshold: 5.0  # [m] (progress)
+    lane_keeping_deviation_limit: 0.5  # [m] (lane keeping)
+    lane_keeping_horizon_window: 2.0  # [s] (lane keeping)
+
+    # Waives any sub-metric the human driver also fails. Doubles the scoring cost, because the
+    # human trajectory has to be simulated and scored too.
+    #   false -> EPDMS* (what prior works report)
+    #   true  -> EPDMS  (the leaderboard number)
+    # Measured on stage2 08.15_14.10 / navtest: +0.0135 total, and all of it is lane_keeping
+    # (0.848 -> 0.953, 10.6% of tokens waived). Prefer the eval script's HUMAN_PENALTY_FILTER
+    # env var over overriding this key, since the script also keeps the two output dirs apart.
+    human_penalty_filter: false

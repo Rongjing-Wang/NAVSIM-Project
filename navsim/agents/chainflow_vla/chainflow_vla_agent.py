@@ -25,6 +25,7 @@ from navsim.agents.abstract_agent import AbstractAgent
 from pytorch_lightning.callbacks import ModelCheckpoint, ProgressBar, LearningRateMonitor
 from navsim.common.dataloader import MetricCacheLoader
 from navsim.common.dataclasses import SensorConfig
+from navsim.planning.utils.cpu_budget import available_cpu_count
 from omegaconf import OmegaConf
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,12 @@ def _resolve_enable_ray(enable_ray: Optional[bool]) -> bool:
     if enable_ray is not None:
         return bool(enable_ray)
     return _env_flag("CHAINFLOW_ENABLE_RAY", True)
+
+
+def _global_rank() -> int:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank()
+    return int(os.getenv("LOCAL_RANK", "0"))
 
 class LitProgressBar(ProgressBar):
 
@@ -194,19 +201,41 @@ class ChainFlowVLAAgent(AbstractAgent):
         self.bce_logit_loss = nn.BCEWithLogitsLoss()
 
         self.use_ray_score = _env_flag("CHAINFLOW_USE_RAY_SCORE", True) and _resolve_enable_ray(enable_ray)
+        # Where the scoring geometry runs. The GPU is busy ~65% of the step and the idle window
+        # coincides exactly with the blocking wait on the CPU scorer, so "torch_cuda" pays for the
+        # geometry out of time the model was not using anyway. "ray" stays the default until the
+        # golden check has been rerun on the pod (tools/check_score_equivalence.py --backend ...).
+        self._score_backend = os.getenv("CHAINFLOW_SCORE_BACKEND", "ray")
+        if self._score_backend not in ("ray", "torch_cpu", "torch_cuda"):
+            raise ValueError(
+                f"CHAINFLOW_SCORE_BACKEND must be ray, torch_cpu or torch_cuda, got {self._score_backend!r}"
+            )
+        self._torch_scorer = None
+        self._score_remote_fns = {}
+        # worker_ray_no_torch divides this by world_size, so overcounting silently oversubscribes
+        # every rank's scoring pool -- and the step waits on the *slowest* sample, so
+        # oversubscription lands straight on the tail it is trying to shorten.
+        default_threads = available_cpu_count()
         try:
-            threads_per_node = int(os.getenv("CHAINFLOW_RAY_SCORE_THREADS", "48"))
+            threads_per_node = int(os.getenv("CHAINFLOW_RAY_SCORE_THREADS", str(default_threads)))
             self._ray_threads_per_node = max(1, threads_per_node)
         except ValueError:
-            self._ray_threads_per_node = 48
+            self._ray_threads_per_node = default_threads
         logger.info(
-            "PDM score parallel: use_ray=%s, threads_per_node=%s",
+            "PDM score parallel: use_ray=%s, threads_per_node=%s, backend=%s",
             self.use_ray_score,
             self._ray_threads_per_node,
+            self._score_backend,
         )
 
+        # Every rank gets its own Ray instance (worker_ray_no_torch), so a rank with idle cores
+        # cannot help a rank that drew a slow scene, and DDP makes the step wait for the slowest.
+        # This logs each call so tools/run_profile_score_balance.sh can compare the per-step max
+        # across ranks against the mean, i.e. what one shared cluster would actually recover.
+        self._score_timing = _env_flag("CHAINFLOW_SCORE_TIMING", False)
+        self._score_calls = 0
+
         self.worker = None
-        self.worker_map = None
         self.train_metric_cache_paths = None
         self.test_metric_cache_paths = None
         self.train_metric_cache_paths_synthetic = None
@@ -250,13 +279,11 @@ class ChainFlowVLAAgent(AbstractAgent):
             return
 
         from navsim.planning.utils.multithreading.worker_ray_no_torch import RayDistributedNoTorch
-        from nuplan.planning.utils.multithreading.worker_utils import worker_map
 
         self.worker = RayDistributedNoTorch(
             threads_per_node=self._ray_threads_per_node,
             log_to_driver=False,
         )
-        self.worker_map = worker_map
 
     def name(self) -> str:
         """Inherited, see superclass."""
@@ -375,6 +402,12 @@ class ChainFlowVLAAgent(AbstractAgent):
         target_trajectory = targets["trajectory"]
         proposals = proposals.detach()
 
+        # One Ray task per sample. Splitting the proposal axis to hand Ray more, smaller tasks was
+        # tried and measured neutral: it does raise the pod from 17.6 to a peak of 71.6 of its 72
+        # cores, but every block re-pays the metric cache load (41 ms, two thirds of which is
+        # unpickling shapely geometry and rebuilding an STRtree, so sharing the decoded cache
+        # through Ray's object store does not help either). At 2 blocks the step is unchanged
+        # (2.5845 -> 2.5849 s over 100 steps); at 4 blocks it is worse.
         data_points = [
             {
                 "token": metric_cache_paths[token] if token in metric_cache_paths else metric_cache_paths_synthetic[token],
@@ -384,14 +417,12 @@ class ChainFlowVLAAgent(AbstractAgent):
             for token, poses in zip(targets["token"], proposals.cpu().numpy())
         ]
 
-        if self.use_ray_score:
-            self._ensure_score_worker()
-            assert self.worker_map is not None
-            all_res = self.worker_map(self.worker, self.get_scores, data_points)
+        if self._score_backend == "ray":
+            all_res = self._score_map(self.get_scores, data_points)
+            target_scores = torch.FloatTensor(np.stack([res[0] for res in all_res])).to(proposals.device)
         else:
-            all_res = self.get_scores(data_points)
-
-        target_scores = torch.FloatTensor(np.stack([res[0] for res in all_res])).to(proposals.device)
+            all_res = self._score_torch(data_points, proposals.device)
+            target_scores = torch.stack([res["scores"] for res in all_res]).float()
 
         final_scores = target_scores[:, :, -1]
 
@@ -401,7 +432,7 @@ class ChainFlowVLAAgent(AbstractAgent):
             l2_2s = torch.linalg.norm(proposals[:, 0] - target_trajectory, dim=-1)[:, :4]
 
             return final_scores[:, 0].mean(), best_scores.mean(), final_scores, l2_2s.mean(), target_scores[:, 0]
-        else:
+        elif self._score_backend == "ray":
             key_agent_corners = torch.FloatTensor(np.stack([res[1] for res in all_res])).to(proposals.device)
 
             key_agent_labels = torch.BoolTensor(np.stack([res[2] for res in all_res])).to(proposals.device)
@@ -409,6 +440,112 @@ class ChainFlowVLAAgent(AbstractAgent):
             all_ego_areas = torch.BoolTensor(np.stack([res[3] for res in all_res])).to(proposals.device)
 
             return final_scores, best_scores, target_scores, key_agent_corners, key_agent_labels, all_ego_areas
+        else:
+            return (
+                final_scores,
+                best_scores,
+                target_scores,
+                torch.stack([res["key_agent_corners"] for res in all_res]).float(),
+                torch.stack([res["key_agent_labels"] for res in all_res]),
+                torch.stack([res["ego_areas"] for res in all_res]),
+            )
+
+    def _score_map(self, function, data_points):
+        """Fans data points out over the rank's Ray pool, or runs them inline when Ray is off."""
+        if not self.use_ray_score:
+            return function(data_points)
+
+        self._ensure_score_worker()
+        from nuplan.planning.utils.multithreading.worker_utils import worker_map
+
+        start = time.perf_counter() if self._score_timing else None
+        results = worker_map(self.worker, function, data_points)
+        if start is not None:
+            logger.info(
+                "SCORE_TIMING rank=%s call=%s samples=%s ms=%.1f",
+                _global_rank(),
+                self._score_calls,
+                len(data_points),
+                (time.perf_counter() - start) * 1e3,
+            )
+            self._score_calls += 1
+        return results
+
+    def _score_stream(self, function, data_points):
+        """Yields ``(index, output)`` per data point, in completion order rather than batch order.
+
+        ``worker_map`` is a barrier: it does not hand back the first sample until the slowest
+        sample's cache load, transform and simulate have all finished. That serializes the two
+        halves of scoring for no reason -- the samples are independent, so the geometry for one
+        sample only needs that sample's Ray task.
+        """
+        if not self.use_ray_score:
+            yield from enumerate(function(data_points))
+            return
+
+        self._ensure_score_worker()
+        import ray
+
+        # Registered once per process; ray.remote re-exports the function to the workers otherwise.
+        remote_fn = self._score_remote_fns.get(function)
+        if remote_fn is None:
+            remote_fn = ray.remote(function)
+            self._score_remote_fns[function] = remote_fn
+
+        # One task per sample, which is what worker_map already produced: it chunks into
+        # number_of_threads pieces and there are far more threads than samples in a batch.
+        pending = {remote_fn.remote([point]): index for index, point in enumerate(data_points)}
+        while pending:
+            ready, _ = ray.wait(list(pending), num_returns=1)
+            (output,) = ray.get(ready[0])
+            yield pending.pop(ready[0]), output
+
+    def _score_torch(self, data_points, device: torch.device):
+        """Ray does the cache load, transform and simulate; the geometry runs on ``device``."""
+        from .utils.pdm_score import get_score_inputs, proposal_sampling
+        from .utils.pdm_score_bundle import ScoreBundle
+        from .utils.pdm_score_torch import PDMScorerTorch
+
+        if self._torch_scorer is None:
+            self._torch_scorer = PDMScorerTorch(proposal_sampling)
+
+        if self._score_backend == "torch_cpu":
+            device = torch.device("cpu")
+
+        results = [None] * len(data_points)
+        start = time.perf_counter() if self._score_timing else None
+        geometry = 0.0
+        # float64 throughout: the cached map polygons are float32 but GEOS promotes them to double,
+        # so float64 is what shapely is being fed today. Inheriting the trainer's 16-mixed autocast
+        # here would be a silent correctness failure rather than a slow one.
+        with torch.no_grad(), torch.autocast(device_type=device.type, enabled=False):
+            for index, (states, arrays, host) in self._score_stream(get_score_inputs, data_points):
+                clock = time.perf_counter() if self._score_timing else None
+                results[index] = self._torch_scorer.score_tensors(
+                    states, ScoreBundle.from_arrays(arrays).to(device), host, device=device
+                )
+                if clock is not None:
+                    geometry += time.perf_counter() - clock
+
+        if start is not None:
+            # Same format as the ray backend's, and now the same meaning: the whole scoring wall.
+            # The geometry line is a subtotal of it rather than something to add to it, so the gap
+            # between the two is how much of the device half the Ray half managed to hide.
+            logger.info(
+                "SCORE_TIMING rank=%s call=%s samples=%s ms=%.1f",
+                _global_rank(),
+                self._score_calls,
+                len(data_points),
+                (time.perf_counter() - start) * 1e3,
+            )
+            self._score_calls += 1
+            logger.info(
+                "SCORE_TIMING_GEOMETRY rank=%s samples=%s ms=%.1f",
+                _global_rank(),
+                len(data_points),
+                geometry * 1e3,
+            )
+        return results
 
     def compute_loss(
             self,

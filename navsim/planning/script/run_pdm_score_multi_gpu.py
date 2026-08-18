@@ -107,6 +107,172 @@ def _ar_proposal_columns(
     }
 
 
+def _noise_group_columns(
+    group_scores: npt.NDArray[np.float64],
+    selected_idx: int,
+) -> Dict[str, Any]:
+    """
+    Summarize the reward spread *within* one anchor, from a ``[K, num_modes]`` reward array.
+
+    This is the GRPO precondition and it is not the oracle gap. The oracle gap ranks the 64 modes,
+    i.e. 64 different conditionings, and no per-mode objective can act on that ranking. A group
+    that GRPO can form is one anchor's K draws, so the number that decides whether the objective
+    has any gradient at all is the std of the reward over those K -- if it is 0 the advantage is 0
+    for every mode, however low the scene's absolute score is.
+    """
+    num_groups = group_scores.shape[0]
+    per_mode_std = group_scores.std(axis=0)
+    per_mode_range = group_scores.max(axis=0) - group_scores.min(axis=0)
+    per_mode_lift = group_scores.max(axis=0) - group_scores[0]
+    return {
+        "noise_groups": int(num_groups),
+        # The three headline numbers. within_std_mean is what the advantage divides by; if
+        # within_nonzero_frac is near 0 the group is degenerate and GRPO cannot start.
+        "within_std_mean": float(per_mode_std.mean()),
+        "within_range_mean": float(per_mode_range.mean()),
+        "within_nonzero_frac": float((per_mode_range > 1e-6).mean()),
+        # Headroom a per-mode objective could capture: how much better a mode's best draw is than
+        # the draw it deploys today.
+        "within_best_lift_mean": float(per_mode_lift.mean()),
+        "within_std_at_selected": float(per_mode_std[selected_idx]),
+        "within_best_lift_at_selected": float(per_mode_lift[selected_idx]),
+        # Side by side with the across-anchor spread, so the two are never confused again.
+        "across_mode_std_group0": float(group_scores[0].std()),
+        "_group_true_scores": group_scores.astype(np.float32),
+    }
+
+
+def _noise_group_row(
+    metric_cache: Any,
+    noise_group_proposals: npt.NDArray[np.float64],
+    selected_idx: int,
+    simulator: PDMSimulator,
+    scorer: PDMScorer,
+) -> Dict[str, Any]:
+    """Score K draws per anchor with the *eval* scorer, then summarize the within-anchor spread."""
+    num_groups, num_modes = noise_group_proposals.shape[:2]
+    flat = noise_group_proposals.reshape(num_groups * num_modes, *noise_group_proposals.shape[2:])
+    # One simulate pass over K*modes. `pdm_score_all_proposals` re-aggregates each proposal against
+    # the GT row alone, so the flattened call is per-proposal identical to K separate calls.
+    results = pdm_score_all_proposals(
+        metric_cache=metric_cache,
+        proposals=flat,
+        future_sampling=simulator.proposal_sampling,
+        simulator=simulator,
+        scorer=scorer,
+    )
+    group_scores = np.array([result.score for result in results], dtype=np.float64).reshape(
+        num_groups, num_modes
+    )
+    return _noise_group_columns(group_scores, selected_idx)
+
+
+# Column order of `get_sub_score`'s `scores` array, which is also PDMResults' field order, so the
+# train-cache rows land in the same CSV columns as the eval ones.
+_TRAIN_SCORE_COLUMNS = (
+    "no_at_fault_collisions",
+    "drivable_area_compliance",
+    "ego_progress",
+    "time_to_collision_within_bound",
+    "comfort",
+    "driving_direction_compliance",
+    "score",
+)
+
+
+def _train_cache_row(cache_path: Path, prediction: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Score a token with the *training* reward rather than the eval one.
+
+    navtrain's only metric cache (``ipad_metric_cache``) was pickled from
+    ``train_metric_chache.MetricCache``, which has no ``trajectory`` field and carries
+    ``pdm_progress`` instead, so ``pdm_score`` cannot read it at all. The way in is the reward the
+    training loop itself uses, ``get_sub_score``, whose progress term normalizes against the cached
+    ``pdm_progress`` instead of against the best proposal in the batch. That makes these numbers a
+    different quantity from a navtest CSV -- they must not be compared to one -- and the right
+    quantity for a diagnostic about a reward objective, since this is the reward Stage 3 optimizes.
+    """
+    from navsim.agents.chainflow_vla.utils.pdm_score import get_sub_score
+
+    proposal_logits = np.asarray(prediction["proposal_logits"], dtype=np.float64)
+    selected_idx = int(np.argmax(proposal_logits))
+
+    # Group 0 is the deployment draw and `trajectory` is exactly `proposals[argmax(pdm_score)]`, so
+    # one pass over the proposal set also yields the deployed score -- the two cannot disagree.
+    groups = prediction.get("noise_group_proposals")
+    if groups is None:
+        groups = prediction["proposals"][None]
+
+    # One `get_sub_score` call per group rather than one flattened call over all K: the scorer's
+    # bare `except` sets TTC to 2.0 for every row of the call it fires in, so keeping each call at
+    # one group of modes holds that blast radius to what training already has.
+    group_sub_scores = np.stack(
+        [np.asarray(get_sub_score(cache_path, group, True)[0], dtype=np.float64) for group in groups],
+        axis=0,
+    )  # [K, num_modes, len(_TRAIN_SCORE_COLUMNS)]
+    group_scores = group_sub_scores[..., -1]
+
+    true_scores = group_scores[0]
+    oracle_idx = int(np.argmax(true_scores))
+    top5 = np.argsort(-true_scores)[:5]
+    row: Dict[str, Any] = {
+        name: float(value)
+        for name, value in zip(_TRAIN_SCORE_COLUMNS, group_sub_scores[0, selected_idx])
+    }
+    row.update(
+        {
+            "oracle_score": float(true_scores[oracle_idx]),
+            "oracle_gap": float(true_scores[oracle_idx] - true_scores[selected_idx]),
+            "mean_proposal_score": float(true_scores.mean()),
+            "selector_hit": float(selected_idx == oracle_idx),
+            "selector_top5_hit": float(selected_idx in top5),
+            "_true_scores": true_scores.astype(np.float32),
+            "_proposal_logits": proposal_logits.astype(np.float32),
+            "_true_subscores": group_sub_scores[0, :, :-1].astype(np.float32),
+        }
+    )
+    if group_scores.shape[0] >= 2:
+        row.update(_noise_group_columns(group_scores, selected_idx))
+        group_logits = prediction.get("noise_group_logits")
+        if group_logits is not None:
+            row.update(
+                _deployed_lift_columns(
+                    group_scores=group_scores,
+                    group_logits=np.asarray(group_logits, dtype=np.float64),
+                )
+            )
+    return row
+
+
+def _deployed_lift_columns(
+    group_scores: npt.NDArray[np.float64],
+    group_logits: npt.NDArray[np.float64],
+) -> Dict[str, Any]:
+    """
+    De-bias the deployed-mode lift by letting every draw pick its own mode.
+
+    ``within_best_lift_at_selected`` holds the mode fixed at group 0's argmax, which conditions the
+    comparison on "group 0's draw of this mode already looked best" and so understates the gain a
+    better draw buys. Deployment does not work that way: a different draw produces different scorer
+    logits and therefore may deploy a different mode. So the honest quantity is the spread of
+    ``score(argmax_m logits_k[m])`` over k -- what the pipeline would actually ship if it had drawn
+    k instead of 0.
+
+    ``group_scores`` and ``group_logits`` are both ``[K, num_modes]``; row 0 is the deployment draw.
+    """
+    deployed_idcs = group_logits.argmax(axis=1)
+    deployed = group_scores[np.arange(group_scores.shape[0]), deployed_idcs]
+    return {
+        "deployed_score_group0": float(deployed[0]),
+        "deployed_std_over_groups": float(deployed.std()),
+        "deployed_best_lift": float(deployed.max() - deployed[0]),
+        "deployed_mean_lift": float(deployed.mean() - deployed[0]),
+        "deployed_mode_stability": float((deployed_idcs == deployed_idcs[0]).mean()),
+        "_group_proposal_logits": group_logits.astype(np.float32),
+        "_group_deployed_idcs": deployed_idcs.astype(np.int32),
+    }
+
+
 def _oracle_diagnostic_row(
     metric_cache: Any,
     prediction: Dict[str, Any],
@@ -173,6 +339,16 @@ def _oracle_diagnostic_row(
                 scorer=scorer,
             )
         )
+    if prediction.get("noise_group_proposals") is not None:
+        row.update(
+            _noise_group_row(
+                metric_cache=metric_cache,
+                noise_group_proposals=prediction["noise_group_proposals"],
+                selected_idx=selected_idx,
+                simulator=simulator,
+                scorer=scorer,
+            )
+        )
     return row
 
 
@@ -194,6 +370,7 @@ def run_pdm_score(args: List[PDMScoreTask]) -> List[Dict[str, Any]]:
     simulator: PDMSimulator = instantiate(cfg.simulator)
     scorer: PDMScorer = instantiate(cfg.scorer)
     metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
+    train_metric_cache = _bool_cfg(getattr(cfg, "train_metric_cache", False))
 
     scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
     scene_filter.log_names = log_names
@@ -218,27 +395,35 @@ def run_pdm_score(args: List[PDMScoreTask]) -> List[Dict[str, Any]]:
         log_name = scene_dict_list[0]["log_name"]
         score_row: Dict[str, Any] = {"token": token, "log_name": log_name, "valid": True}
         try:
-            metric_cache = metric_cache_loader.get_from_token(token)
             prediction = merged_predictions[token]
-            trajectory = prediction["trajectory"]
-            pdm_result = pdm_score(
-                metric_cache=metric_cache,
-                model_trajectory=trajectory,
-                future_sampling=simulator.proposal_sampling,
-                simulator=simulator,
-                scorer=scorer,
-            )
-            score_row.update(asdict(pdm_result))
-            if "proposals" in prediction:
+            if train_metric_cache:
                 score_row.update(
-                    _oracle_diagnostic_row(
-                        metric_cache=metric_cache,
+                    _train_cache_row(
+                        cache_path=metric_cache_loader.metric_cache_paths[token],
                         prediction=prediction,
-                        selected_score=pdm_result.score,
-                        simulator=simulator,
-                        scorer=scorer,
                     )
                 )
+            else:
+                metric_cache = metric_cache_loader.get_from_token(token)
+                trajectory = prediction["trajectory"]
+                pdm_result = pdm_score(
+                    metric_cache=metric_cache,
+                    model_trajectory=trajectory,
+                    future_sampling=simulator.proposal_sampling,
+                    simulator=simulator,
+                    scorer=scorer,
+                )
+                score_row.update(asdict(pdm_result))
+                if "proposals" in prediction:
+                    score_row.update(
+                        _oracle_diagnostic_row(
+                            metric_cache=metric_cache,
+                            prediction=prediction,
+                            selected_score=pdm_result.score,
+                            simulator=simulator,
+                            scorer=scorer,
+                        )
+                    )
 
         except Exception:
             logger.warning("----------- Agent failed for token %s:", token)
@@ -381,13 +566,43 @@ def main(cfg: DictConfig) -> None:
 
     oracle_diagnostic = _bool_cfg(getattr(cfg, "oracle_diagnostic", False))
     ar_proposal_diagnostic = _bool_cfg(getattr(cfg, "ar_proposal_diagnostic", False))
+    # Score with the training reward (`get_sub_score` on a `pdm_progress`-carrying cache) instead
+    # of the eval one. Required for any navtrain split: `ipad_metric_cache` was pickled from a
+    # different `MetricCache` dataclass and `pdm_score` cannot read it.
+    train_metric_cache = _bool_cfg(getattr(cfg, "train_metric_cache", False))
+    if train_metric_cache and ar_proposal_diagnostic:
+        raise ValueError(
+            "ar_proposal_diagnostic scores through pdm_score_all_proposals, which needs the eval "
+            "metric cache; it cannot be combined with train_metric_cache=true."
+        )
+    # Single knob, read off the agent config the decoder itself reads, so the two can never
+    # disagree about how many draws exist. The within-anchor columns need the scorer logits to
+    # locate the deployed mode, which only the oracle path dumps.
+    noise_groups = int(getattr(cfg.agent.config, "diffusion_noise_group_diagnostic", 0) or 0)
     # The AR columns are deltas against the post-diffusion proposal scores, so the oracle
-    # diagnostic has to run for them to have anything to compare to.
-    oracle_diagnostic = oracle_diagnostic or ar_proposal_diagnostic
+    # diagnostic has to run for them to have anything to compare to. The train-cache path needs the
+    # dump too: it locates the deployed mode from the scorer logits rather than re-scoring
+    # `trajectory` separately.
+    oracle_diagnostic = (
+        oracle_diagnostic or ar_proposal_diagnostic or noise_groups >= 2 or train_metric_cache
+    )
+    if train_metric_cache:
+        logger.info(
+            "train_metric_cache=True: scoring with the training reward (get_sub_score). These "
+            "scores normalize progress by the cached pdm_progress and are NOT comparable to a "
+            "navtest eval CSV."
+        )
     if oracle_diagnostic:
         logger.info("oracle_diagnostic=True: scoring every proposal to measure the selector gap.")
     if ar_proposal_diagnostic:
         logger.info("ar_proposal_diagnostic=True: also scoring the pre-diffusion AR proposals.")
+    if noise_groups >= 2:
+        logger.info(
+            "diffusion_noise_group_diagnostic=%s: scoring %s draws per anchor to measure the "
+            "within-anchor reward spread.",
+            noise_groups,
+            noise_groups,
+        )
 
     scene_loader_inference, dataloader = _build_inference_dataset(cfg, agent)
     trainer = pl.Trainer(**cfg.trainer.params)

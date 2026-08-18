@@ -21,3 +21,7 @@ seed: 0
 deterministic: false
 oracle_diagnostic: false # also score every proposal to measure the learned selector's gap to a perfect one
 ar_proposal_diagnostic: false # additionally score the pre-diffusion AR proposals; implies oracle_diagnostic
+# Score with the training reward (get_sub_score) instead of the eval one. Mandatory on navtrain:
+# ipad_metric_cache was pickled from train_metric_chache.MetricCache, which has no `trajectory`
+# field, so pdm_score cannot read it at all. Implies oracle_diagnostic.
+train_metric_cache: false

@@ -2,20 +2,22 @@
 # PDM-score eval of the released stage2 checkpoint on navtest.
 #
 # Run inside the rlaunch pod (needs the navsimtraincache mount for the VLM cache):
-#   bash tools/run_eval_stage2.sh                  # full navtest (12146 tokens)
-#   MAX_SCENES=20 bash tools/run_eval_stage2.sh    # smoke test
-#   GPUS_PER_NODE=1 bash tools/run_eval_stage2.sh  # single GPU
-#   CHECKPOINT=exp/.../epoch-epoch=39-step-step=86080.ckpt bash tools/run_eval_stage2.sh
+#   bash /data/navsim/VAR/tools/run_eval_stage2.sh                  # full navtest (12146 tokens)
+#   MAX_SCENES=20 bash /data/navsim/VAR/tools/run_eval_stage2.sh    # smoke test
+#   GPUS_PER_NODE=1 bash /data/navsim/VAR/tools/run_eval_stage2.sh  # single GPU
+#   CHECKPOINT=/data/navsim/VAR/exp/var/train_stage2/08.11_18.15/lightning_logs/version_2/checkpoints/epoch-epoch=37-step-step=65436.ckpt \
+#     bash /data/navsim/VAR/tools/run_eval_stage2.sh
 #
-# AGENT must match the config the checkpoint was trained under. A Stage 3 checkpoint carries
-# a head that chainflow_vla_stage2 never builds, so the strict load fails -- eval those with
-#   AGENT=chainflow_vla_stage3_grpo bash tools/run_eval_stage2.sh
+# A Stage 3 checkpoint loads here unchanged: GRPO adds no parameters (its BC reference decoder
+# lives in a plain list, so nn.Module never registers it) and the two state_dicts have identical
+# key sets. Use /data/navsim/VAR/tools/run_eval_stage3.sh for those anyway -- it pins
+# ddim_sampling_eta, which is the one config difference that changes the score, and keeps the
+# output dirs apart.
 set -euo pipefail
 
-REPO=/data/navsim/VAR
 PYTHON=/data/conda/envs/VAR/bin/python
 # Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
-CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage2/08.05_10.36/lightning_logs/version_2/checkpoints/epoch-epoch=39-step-step=86040.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=01-step-step=2870.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 
 # Precomputed InternVL hidden states. Verified to hold last_hidden_state
@@ -25,8 +27,8 @@ VLM_CACHE=/mnt/navsimtraincache/navtest_recogdrive_vlm2B_traj_cache_first_forwar
 
 # The DINOv2 backbone weight in the agent config is a relative path, so the
 # working directory has to be the repo root.
-cd "${REPO}"
-source tools/env.sh
+cd /data/navsim/VAR
+source /data/navsim/VAR/tools/env.sh
 
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-navtest_stage2}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L | wc -l)}"
@@ -44,5 +46,5 @@ VLM_FEATURE_CACHE_PATH="${VLM_CACHE}" \
 GPUS_PER_NODE="${GPUS_PER_NODE}" \
 EXPERIMENT_NAME="${EXPERIMENT_NAME}" \
 EVAL_EXTRA_OVERRIDES="${overrides}" \
-  bash scripts/evaluation/run_chainflow_vla_pdm_score_evaluation.sh \
-  2>&1 | tee "${REPO}/exp/${EXPERIMENT_NAME}.log"
+  bash /data/navsim/VAR/scripts/evaluation/run_chainflow_vla_pdm_score_evaluation.sh \
+  2>&1 | tee "/data/navsim/VAR/exp/${EXPERIMENT_NAME}.log"

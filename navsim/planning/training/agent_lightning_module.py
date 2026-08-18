@@ -146,6 +146,14 @@ class AgentLightningModule(pl.LightningModule):
                 # proposal_list[-1] is the exact tensor TrajectoryDecoder detaches and hands to
                 # the diffusion decoder, so scoring it isolates what the diffusion delta buys.
                 ar_proposals = predictions["proposal_list"][-1].cpu().numpy()
+            # Keyed off what the decoder returned rather than a flag of its own: the K draws only
+            # exist when agent.config.diffusion_noise_group_diagnostic >= 2, and that same field
+            # is what the eval driver reads to decide whether to score them.
+            noise_group_proposals = None
+            noise_group_logits = None
+            if "noise_group_proposals" in predictions:
+                noise_group_proposals = predictions["noise_group_proposals"].cpu().numpy()
+                noise_group_logits = predictions["noise_group_logits"].cpu().numpy()
         result = {}
         for index, (pose, token) in enumerate(zip(poses.cpu().numpy(), tokens)):
             proposal = Trajectory(pose)
@@ -164,4 +172,7 @@ class AgentLightningModule(pl.LightningModule):
                 result[token]['proposal_logits'] = proposal_logits[index]
             if self.dump_ar_proposals:
                 result[token]['ar_proposals'] = ar_proposals[index]
+            if noise_group_proposals is not None:
+                result[token]['noise_group_proposals'] = noise_group_proposals[index]
+                result[token]['noise_group_logits'] = noise_group_logits[index]
         return result

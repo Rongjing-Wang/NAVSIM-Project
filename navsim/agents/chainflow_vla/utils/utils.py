@@ -2,13 +2,23 @@
 # Copyright (c) 2026 AFARI-Model. All Rights Reserved.
 # ------------------------------------------------------------------------
 
-from typing import Tuple
+from typing import Any, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from navsim.agents.chainflow_vla.utils.embeddings import SinusoidalTimestepEmbedding
+
+
+def grpo_setting(grpo_config: Any, key: str, default: Any) -> Any:
+    """Read one key out of the nested ``grpo`` config block, which may be a dict or a DictConfig."""
+    if grpo_config is None:
+        return default
+    value = grpo_config.get(key, default) if hasattr(grpo_config, "get") else getattr(
+        grpo_config, key, default
+    )
+    return default if value is None else value
 
 
 def bicycle_integrate_xyh_v(

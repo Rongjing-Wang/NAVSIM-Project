@@ -40,6 +40,10 @@ config:
   diffusion_ego_status_dim: 8
   diffusion_vlm_hidden_dim: 1536
   diffusion_use_ar_proposal_tokens: false
+  # Eval-only diagnostic: draw K sample sets per anchor so the simulator can measure the reward
+  # spread within one conditioning, which is the group a per-mode reward objective can form. 0
+  # leaves the eval path untouched; group 0 stays the deployment draw at any K.
+  diffusion_noise_group_diagnostic: 0
   # DDIM-specific
   ddim_num_train_timesteps: 1000
   ddim_beta_schedule: "scaled_linear"

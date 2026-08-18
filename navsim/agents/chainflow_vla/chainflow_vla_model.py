@@ -3,7 +3,8 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from navsim.agents.chainflow_vla.utils import pylogger
+from navsim.agents.chainflow_vla.utils import forward_timing, pylogger
+from navsim.agents.chainflow_vla.utils.utils import grpo_setting
 
 from .decoders.decoder_score.score import ScoreDecoder
 from .decoders.decoder_traj import TrajectoryDecoder
@@ -45,12 +46,16 @@ class ChainFlowVLAModel(nn.Module):
 
         self.trajectory_decoder = TrajectoryDecoder(config)
         self._use_diffusion_decoder = bool(getattr(config, "use_diffusion_decoder", False))
+        self._shape_logged = False
         self._train_scorer = bool(getattr(config, "train_scorer", True))
         self.score_decoder = ScoreDecoder(config)
         self._rl_residual_only = bool(getattr(config, "rl_enabled", False)) and bool(
             getattr(config, "rl_residual_only", True)
         )
         self._rwr_enabled = bool(getattr(config, "rwr_enabled", False))
+        grpo_cfg = getattr(config, "grpo", None) or {}
+        self._grpo_enabled = bool(grpo_setting(grpo_cfg, "enabled", False))
+        self._grpo_bc_coef = float(grpo_setting(grpo_cfg, "bc_coef", 0.0))
 
         self._configure_trainable_parameters()
         # Lightning >= 2.2 deliberately no longer calls LightningModule.train() at the start
@@ -58,7 +63,7 @@ class ChainFlowVLAModel(nn.Module):
         # so whatever mode a module is built in is the mode it trains in. nn.Module defaults
         # to training=True, which means the frozen part has to be put into eval mode here or
         # never. See train() for why it must be in eval mode at all.
-        if self._rl_residual_only or self._rwr_enabled:
+        if self._rl_residual_only or self._rwr_enabled or self._grpo_enabled:
             self.train(True)
 
     def _count_enabled_sensors(self, keys: Tuple[str, ...]) -> int:
@@ -170,7 +175,7 @@ class ChainFlowVLAModel(nn.Module):
             self.score_decoder.rl_residual_head.train(mode)
             return self
 
-        if self._rwr_enabled:
+        if self._rwr_enabled or self._grpo_enabled:
             super().train(False)
             # Delegates: the trajectory decoder keeps its AR anchors in eval mode and lets only
             # the diffusion decoder follow `mode`.
@@ -210,6 +215,17 @@ class ChainFlowVLAModel(nn.Module):
 
             scene_tokens = self.scene_embeds.repeat(batch_size, 1, 1, 1)
             image_scene_tokens = self.image_backbone(img, scene_tokens)
+            forward_timing.mark("backbone")
+            if forward_timing.ENABLED and not self._shape_logged:
+                self._shape_logged = True
+                patch = self.image_backbone.patch_size
+                log.info(
+                    "FORWARD_SHAPE images=%s patches/image=%s kept/image=%s -> %s",
+                    img.shape[0] * img.shape[1],
+                    (img.shape[-2] // patch) * (img.shape[-1] // patch),
+                    self._config.num_scene_tokens,
+                    tuple(image_scene_tokens.shape),
+                )
             log.debug(f"Backbone image - {image_scene_tokens.shape}")
             scene_features.append(image_scene_tokens)
 
@@ -230,12 +246,92 @@ class ChainFlowVLAModel(nn.Module):
         }
 
 
+    def _attach_grpo_selection(
+        self,
+        output: Dict[str, torch.Tensor],
+        encoded_features: Dict[str, torch.Tensor],
+        features: Dict[str, torch.Tensor],
+    ) -> None:
+        """
+        Reduce the K-draw rollout to one trajectory per draw, then take its log-prob with gradient.
+
+        The frozen scorer is re-run on every draw's own 64 proposals rather than once on draw 0.
+        That is not a cost we can avoid: the mode the scorer deploys changes between draws 74% of
+        the time (measured mode stability 0.265 at K=8), so selecting once on draw 0 would score a
+        trajectory no other draw actually deploys, and the reward would not be the deployed metric.
+
+        Writes into ``output``:
+          ``grpo_selected_trajectory``  ``[batch, K, poses, 3]`` -- what the loss must simulate
+          ``grpo_logprobs``             ``[batch, steps, K]`` with gradient -- the only grad path
+          ``grpo_bc_logprobs``          ``[batch, steps, bc_modes]`` with gradient, if bc_coef > 0
+        """
+        group_proposals = output.get("grpo_group_proposals")
+        chain = output.get("grpo_chain")
+        if group_proposals is None or chain is None:
+            return
+        batch_size, group_size, num_modes = group_proposals.shape[:3]
+        num_poses = group_proposals.shape[3]
+
+        with torch.no_grad():
+            group_logits = torch.stack(
+                [
+                    self.score_decoder(
+                        proposals=group_proposals[:, group_idx],
+                        scene_features=encoded_features["scene_features"],
+                        ego_token=encoded_features["ego_token"],
+                        vlm_hidden_state=features.get("vlm_hidden_state"),
+                    )["pdm_score"]
+                    for group_idx in range(group_size)
+                ],
+                dim=1,
+            )
+        selected = torch.argmax(group_logits, dim=2)  # [batch, K]
+        output["grpo_group_logits"] = group_logits
+        output["grpo_selected_idx"] = selected
+
+        batch_idx = torch.arange(batch_size, device=selected.device)[:, None]
+        group_idx = torch.arange(group_size, device=selected.device)[None, :]
+        output["grpo_selected_trajectory"] = group_proposals[batch_idx, group_idx, selected]
+
+        # chain is [batch, steps + 1, K, modes, poses, 3]; keep the one selected mode per draw.
+        chain_len = chain.shape[1]
+        mode_index = selected[:, None, :, None, None, None].expand(
+            batch_size, chain_len, group_size, 1, num_poses, 3
+        )
+        selected_chain = chain.gather(3, mode_index).squeeze(3)
+        # The anchors are per-mode and shared across draws, so the same gather on the mode axis.
+        anchors = output["grpo_anchors"]
+        selected_anchors = anchors[batch_idx, selected]
+
+        output["grpo_logprobs"] = self.trajectory_decoder.grpo_logprobs(
+            selected_chain,
+            output["grpo_timesteps"],
+            selected_anchors,
+            features.get("vlm_hidden_state"),
+            encoded_features["ego_status_last"][..., 3:],
+        )
+        if self._grpo_bc_coef > 0.0:
+            output["grpo_bc_logprobs"] = self.trajectory_decoder.grpo_bc_logprobs(
+                anchors,
+                features.get("vlm_hidden_state"),
+                encoded_features["ego_status_last"][..., 3:],
+                features.get("scenario_token"),
+            )
+        # Consumed here. Dropping them keeps the rollout's 64-mode tensors from being held alive
+        # through the loss and the simulator call, which is the longest-lived part of the step.
+        output.pop("grpo_chain")
+        output.pop("grpo_anchors")
+        output.pop("grpo_timesteps")
+
     def forward(
         self,
         features: Dict[str, torch.Tensor],
         targets: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
+        forward_timing.mark("start")
+
         encoded_features = self.scene_encoder(features)
+        forward_timing.mark("encoder_rest")
         output = self.trajectory_decoder(
             ego_token=encoded_features["ego_token"],
             scene_features=encoded_features["scene_features"],
@@ -244,8 +340,14 @@ class ChainFlowVLAModel(nn.Module):
             scenario_token=features.get("scenario_token"),
             targets=targets,
         )
+        forward_timing.mark("traj_decoder")
+
+        if self.training and self._grpo_enabled:
+            self._attach_grpo_selection(output, encoded_features, features)
+            forward_timing.mark("grpo_select")
 
         if self.training and not self._train_scorer:
+            forward_timing.report()
             proposals = output["proposals"]
             # The scorer is frozen, but reward-weighted regression still needs its choice: the
             # deployed metric is the score of the *selected* proposal, so a run that lifts the
@@ -289,6 +391,8 @@ class ChainFlowVLAModel(nn.Module):
             vlm_hidden_state=features.get("vlm_hidden_state"),
         )
         output.update(score_output)
+        forward_timing.mark("score_decoder")
+        forward_timing.report()
 
         pdm_score = score_output["pdm_score"]
         selected_idx = torch.argmax(pdm_score, dim=1)
@@ -296,5 +400,24 @@ class ChainFlowVLAModel(nn.Module):
             torch.arange(pdm_score.shape[0], device=pdm_score.device),
             selected_idx,
         ]
+
+        # The K-draw diagnostic measures how much the deployed mode gains from a better draw. That
+        # mode is chosen by the scorer, so choosing it once on group 0 conditions the comparison on
+        # "group 0's draw already looked best" and understates the gain. Score every group's own
+        # proposals so the diagnostic can pick each group's mode independently.
+        noise_group_proposals = output.get("noise_group_proposals")
+        if noise_group_proposals is not None:
+            group_logits = [pdm_score]
+            with torch.no_grad():
+                for group_idx in range(1, noise_group_proposals.shape[1]):
+                    group_logits.append(
+                        self.score_decoder(
+                            proposals=noise_group_proposals[:, group_idx],
+                            scene_features=encoded_features["scene_features"],
+                            ego_token=encoded_features["ego_token"],
+                            vlm_hidden_state=features.get("vlm_hidden_state"),
+                        )["pdm_score"]
+                    )
+            output["noise_group_logits"] = torch.stack(group_logits, dim=1)
 
         return output

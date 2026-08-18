@@ -15,15 +15,23 @@ set -euo pipefail
 
 REPO=/data/navsim/VAR
 PYTHON=/data/conda/envs/VAR/bin/python
-# Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
-# Set PRETRAIN= (empty) to train stage2 from scratch -- the other arm of the
-# warm-up ablation, where the AR head and scorer never see a no-VLM phase.
-PRETRAIN="${PRETRAIN:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/last.ckpt}"
+# Empty by default: the AE and the DiT are trained from scratch, so the only weights Stage 2
+# ever loads are the timm DINOv2 backbone and -- through the cache, not as parameters -- the
+# VLA's hidden states. Nothing from ChainFlow-VLA enters a default run.
+#
+# The other arm of the ablation warm-starts the AR head and scorer from ChainFlow's stage1
+# (a no-VLM AE, 0.9402 on navtest, no DiT inside it). That contradicts VAR's premise -- those
+# weights learned to rank proposals in a world with no VLM -- so it is opt-in only:
+#   PRETRAIN=/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/08.08_12.40/lightning_logs/version_0/checkpoints/last.ckpt
+PRETRAIN="${PRETRAIN-}"
 
-# Resume switch. Commented out => fresh run from epoch 0, warm-started from
-# PRETRAIN. Set to a run directory => the newest last.ckpt underneath it is
-# restored in full (weights + optimizer + LR scheduler + epoch counter) and the
-# remaining epochs are written back into that same directory.
+# Resume switch. Commented out => fresh run from epoch 0. Set to a run directory => the
+# newest last.ckpt underneath it is restored in full (weights + optimizer + LR scheduler +
+# epoch counter) and the remaining epochs are written back into that same directory.
+#
+# Either uncomment the line below, or pass it without editing the file (preferred -- bash
+# reads a script incrementally, so editing this file while a run is live can corrupt it):
+#   RESUME_DIR=/data/navsim/VAR/exp/var/train_stage2/<uid> bash tools/run_train_stage2.sh
 #
 # Because the scheduler state is restored, these must match the first launch or
 # the LR curve silently jumps:
@@ -31,7 +39,7 @@ PRETRAIN="${PRETRAIN:-/data/navsim/ChainFlow-VLA/exp/chainflow_vla/train_stage1/
 #   - dataset_size, num_epochs in the agent config (sets the cosine period)
 # It also finishes the original 40 epochs rather than starting 40 more.
 #
-# RESUME_DIR=/data/navsim/VAR/exp/var/train_stage2/08.05_10.36
+RESUME_DIR="${RESUME_DIR-/data/navsim/VAR/exp/var/train_stage2/08.11_18.15}"
 
 # navtrain VLM cache: 1192 logs matching the navtrain split, leaves hold
 # last_hidden_state [2800, 1536]. The similarly named
@@ -74,7 +82,7 @@ if [[ -n "${RESUME_DIR:-}" ]]; then
   echo "[mode] resume experiment=${EXPERIMENT_NAME} uid=${resume_uid}"
   echo "[mode] restoring ${RESUME_CKPT}"
 else
-  echo "[mode] fresh run from epoch 0, warm start from ${PRETRAIN}"
+  echo "[mode] fresh run from epoch 0, AE+DiT from scratch${PRETRAIN:+, warm start from ${PRETRAIN}}"
 fi
 
 # base_lr 2e-4 was tuned for 8 GPUs x batch 6 = effective batch 48. Fewer GPUs
@@ -88,6 +96,11 @@ fi
 overrides="trainer.params.accumulate_grad_batches=${ACCUM}"
 if [[ -n "${resume_uid}" ]]; then
   overrides="${overrides} experiment_uid=${resume_uid}"
+else
+  # With PRETRAIN empty, run_training_full.py's auto_resume globs every sibling run of this
+  # experiment_name and silently restores the newest checkpoint it finds -- a relaunch meant
+  # as epoch 0 would instead continue an unrelated run. RESUME_DIR is the only way to resume.
+  overrides="${overrides} auto_resume=false"
 fi
 if [[ -n "${MAX_STEPS:-}" ]]; then
   overrides="${overrides} trainer.params.limit_train_batches=${MAX_STEPS}"
@@ -113,6 +126,7 @@ fi
 
 PYTHON_BIN="${PYTHON}" \
 AGENT=chainflow_vla_stage2 \
+CHAINFLOW_SCORE_BACKEND="${CHAINFLOW_SCORE_BACKEND:-torch_cuda}" \
 TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtrainval}" \
 TRAIN_PRETRAIN_CKPT_PATH="${PRETRAIN}" \
 TRAIN_RESUME_CKPT_PATH="${RESUME_CKPT}" \

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import copy
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -8,12 +10,18 @@ import torch.utils.checkpoint
 
 from navsim.agents.chainflow_vla.layers.attention import Attention
 from navsim.agents.chainflow_vla.layers.timm_layers import Mlp
-from navsim.agents.chainflow_vla.utils import pylogger
+from navsim.agents.chainflow_vla.utils import forward_timing, pylogger
 from navsim.agents.chainflow_vla.utils.embeddings import RotaryEmbedding, SinusoidalTimestepEmbedding
 from navsim.agents.chainflow_vla.utils.sampling import FlowMatchingTimeSampler, initial_inference_noise
-from navsim.agents.chainflow_vla.utils.utils import ARProposalEncoder, WaypointActionEncoder
+from navsim.agents.chainflow_vla.utils.utils import (
+    ARProposalEncoder,
+    WaypointActionEncoder,
+    grpo_setting,
+)
 
 log = pylogger.get_pylogger(__name__)
+
+_LOG_TWO_PI = math.log(2.0 * math.pi)
 
 
 class DiTBlock(nn.Module):
@@ -67,6 +75,7 @@ class DiTBlock(nn.Module):
         conditioning: torch.Tensor,
         rotary_embedder: Optional[nn.Module] = None,
         query_token_count: Optional[int] = None,
+        cond_repeat: int = 1,
     ) -> torch.Tensor:
         mod_params = self.adaLN_modulation(conditioning)
         shift1, scale1, gate1, shift2, scale2, gate2, shift3, scale3, gate3 = mod_params.chunk(9, dim=-1)
@@ -83,12 +92,22 @@ class DiTBlock(nn.Module):
         if self.has_cross_attn:
             if query_token_count is None or query_token_count >= x.shape[1]:
                 h = self.modulate(self.norm2(x), shift2, scale2)
-                h = self.cross_attn(h, encoder_hidden_states=cond_tokens, rotary_embedder=rotary_embedder)
+                h = self.cross_attn(
+                    h,
+                    encoder_hidden_states=cond_tokens,
+                    rotary_embedder=rotary_embedder,
+                    context_repeat=cond_repeat,
+                )
                 x = x + gate2 * h
             else:
                 x_query = x[:, :query_token_count]
                 h = self.modulate(self.norm2(x_query), shift2, scale2)
-                h = self.cross_attn(h, encoder_hidden_states=cond_tokens, rotary_embedder=rotary_embedder)
+                h = self.cross_attn(
+                    h,
+                    encoder_hidden_states=cond_tokens,
+                    rotary_embedder=rotary_embedder,
+                    context_repeat=cond_repeat,
+                )
                 x = torch.cat((x_query + gate2 * h, x[:, query_token_count:]), dim=1)
 
         h = self.modulate(self.norm3(x), shift3, scale3)
@@ -165,6 +184,47 @@ class DiffusionTrajectoryDecoder(nn.Module):
         # Off by default so stage2 is bit-identical; stage4 needs it because G draws multiply the
         # mode dimension and the 12 blocks' cross-attention activations no longer fit.
         self._grad_checkpointing = bool(getattr(config, "diffusion_grad_checkpointing", False))
+        # Diagnostic only, eval path: draw K sample sets with the deployment sampler so the
+        # simulator can measure the reward spread *within* one anchor. That spread is the GRPO
+        # precondition -- the 0.046 oracle gap is measured across the 64 anchors, which is a
+        # different quantity and cannot stand in for it. 0 or 1 leaves the eval path untouched.
+        self._noise_group_diagnostic = int(getattr(config, "diffusion_noise_group_diagnostic", 0) or 0)
+        # DDIM's stochastic form. At eta=0 the x_T -> x_0 map is deterministic, so the only random
+        # node is the initial noise and there is no per-step density to write a policy ratio
+        # against. eta>0 makes each step a diagonal Gaussian whose mean and sigma are both known in
+        # closed form, which is what makes log pi computable. Stage 2 and eval keep 0.0 so their
+        # behaviour is bit-identical; Stage 3 raises it.
+        self._shape_logged = False
+        self._sampling_eta = float(getattr(config, "ddim_sampling_eta", 0.0))
+        # Floor on the per-step sigma used *only* in the log-prob. The last DDIM step has variance
+        # ~0, so its log N would dominate the sum with a number that says nothing about the policy.
+        # Lives in the nested `grpo` block, which is where every other Stage 3 knob lives.
+        grpo_cfg = getattr(config, "grpo", None) or {}
+        self._min_logprob_std = float(grpo_setting(grpo_cfg, "min_logprob_denoising_std", 0.1))
+        self._grpo_enabled = bool(grpo_setting(grpo_cfg, "enabled", False))
+        self._grpo_group_size = int(grpo_setting(grpo_cfg, "group_size", 8))
+        self._grpo_bc_coef = float(grpo_setting(grpo_cfg, "bc_coef", 0.0))
+        # How many of the 64 modes the BC anchor is evaluated on per step. The anchor holds the
+        # whole distribution, but it is a leash rather than the objective, and a fresh random
+        # subset each step is an unbiased estimate of the same mean at 1/8 of the cost.
+        self._grpo_bc_num_modes = int(grpo_setting(grpo_cfg, "bc_num_modes", 8))
+        self._reference: List["DiffusionTrajectoryDecoder"] = []
+        if self._grpo_enabled:
+            if self._diffusion_type != "ddim":
+                raise ValueError(
+                    f"GRPO needs diffusion_type='ddim', got {self._diffusion_type!r}: the policy "
+                    "ratio is written against DDIM's closed-form per-step Gaussian."
+                )
+            if self._sampling_eta <= 0.0:
+                raise ValueError(
+                    "GRPO needs ddim_sampling_eta > 0: at eta=0 every DDIM step is a Dirac delta "
+                    "and there is no per-step density to differentiate."
+                )
+            if self._grpo_group_size < 2:
+                raise ValueError(
+                    f"grpo.group_size must be >= 2, got {self._grpo_group_size}: the advantage is "
+                    "a draw's reward minus its own group's mean, which is identically 0 at K=1."
+                )
 
         self.action_encoder = WaypointActionEncoder(action_dim=3, hidden_size=self._d_model)
         self.traj_output_proj = nn.Linear(self._d_model, 3)
@@ -290,44 +350,58 @@ class DiffusionTrajectoryDecoder(nn.Module):
         vlm_tokens = self.vlm_feature_encoder(vlm_hidden_state.detach().float())
         
         conditioning = self._expand_by_mode(conditioning + ego_condition, num_modes)
-        cond_tokens = self._expand_by_mode(vlm_tokens, num_modes)
+        # `vlm_tokens` stays unexpanded: the cross-attention context does not depend on the mode,
+        # so the blocks take `cond_repeat` and fold the modes into the query axis instead. Expanding
+        # here would make every block project the same context `num_modes` times over.
         vlm_pooled = self._expand_by_mode(vlm_tokens.mean(dim=1), num_modes)
         
         timesteps_flat = timesteps[:, None].expand(-1, num_modes).reshape(batch_size * num_modes) ##
         hidden_states = self._init_noise(noisy_sample, vlm_pooled, timesteps_flat)
-        
+
+        forward_timing.mark("dit_cond")
+        if forward_timing.ENABLED and not self._shape_logged:
+            self._shape_logged = True
+            log.info(
+                "DIT_SHAPE query=%s cond=%s shared across %s modes",
+                tuple(hidden_states.shape),
+                tuple(vlm_tokens.shape),
+                num_modes,
+            )
+
         query_token_count = None
         if self._use_ar_proposal_tokens:
             hidden_states = self._append_ar_proposal_tokens(hidden_states, proposals)
             query_token_count = self._num_poses
-        # Recomputing each block in backward instead of storing its internals. The cross-attention
-        # context is the VLM's 1408 tokens expanded per mode, so `to_k`/`to_v` alone are ~0.5 GiB
-        # per block at G=2 (batch 6 x 128 modes), and 12 blocks of that does not fit in 80 GiB.
-        # Only the block boundaries survive, which are 1408/16 times smaller. The sampler runs
-        # under no_grad and is unaffected.
+        # Recomputing each block in backward instead of storing its internals. Far less pressing
+        # now that the keys are projected once per sample rather than once per mode, but the block
+        # boundaries are still the smallest thing to keep. The sampler runs under no_grad and is
+        # unaffected.
         use_checkpointing = self._grad_checkpointing and torch.is_grad_enabled()
         for block in self.blocks:
             if use_checkpointing:
                 hidden_states = torch.utils.checkpoint.checkpoint(
                     block,
                     hidden_states,
-                    cond_tokens,
+                    vlm_tokens,
                     conditioning,
                     rotary_embedder=self.rotary_embedder,
                     query_token_count=query_token_count,
+                    cond_repeat=num_modes,
                     use_reentrant=False,
                 )
             else:
                 hidden_states = block(
                     hidden_states,
-                    cond_tokens,
+                    vlm_tokens,
                     conditioning,
                     rotary_embedder=self.rotary_embedder,
                     query_token_count=query_token_count,
+                    cond_repeat=num_modes,
                 )
         if query_token_count is not None:
             hidden_states = hidden_states[:, :query_token_count]
-            
+
+        forward_timing.mark("dit_blocks")
         shift, scale = self.final_adaLN(conditioning).chunk(2, dim=-1)
         hidden_states = DiTBlock.modulate(
             self.final_norm(hidden_states), shift.unsqueeze(1), scale.unsqueeze(1)
@@ -357,6 +431,54 @@ class DiffusionTrajectoryDecoder(nn.Module):
         alpha_prod_t = alphas_cumprod[timesteps].reshape(-1, 1, 1, 1)
         beta_prod_t = 1.0 - alpha_prod_t
         return (noisy_sample - beta_prod_t.sqrt() * pred_noise) / alpha_prod_t.sqrt().clamp_min(1e-12)
+
+    def _ddim_step_stats(
+        self,
+        sample: torch.Tensor,
+        timestep: torch.Tensor,
+        pred_noise: torch.Tensor,
+        eta: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Mean and std of one DDIM step, ``p(x_{t-1} | x_t)``, as a diagonal Gaussian.
+
+        Reimplemented rather than reusing ``DDIMScheduler.step`` because the policy gradient needs
+        the *mean* as a differentiable function of the network output, and ``step`` only returns the
+        already-sampled ``prev_sample``. Every line mirrors diffusers 0.36's ``step`` so that at
+        ``eta=0`` this reproduces the deployment sampler bit for bit -- there is a test for that.
+
+        ``timestep`` is a scalar tensor: DDIM's step size comes from
+        ``num_train_timesteps // num_inference_steps``, which is a property of the schedule, so all
+        entries of a batch are always on the same step.
+        """
+        if self.noise_scheduler is None:
+            raise RuntimeError("DDIM scheduler is not initialized.")
+        scheduler = self.noise_scheduler
+
+        # The alphas buffer is NOT cast to `sample.dtype`. `DDIMScheduler.step` indexes it in its
+        # own dtype (float32) and lets torch promote at each binary op, so upcasting it here -- more
+        # accurate though it is -- shifts the result by ~2e-7 and breaks bitwise equality with the
+        # deployment sampler. Every operator order and every `** 0.5` vs `.sqrt()` choice below is
+        # likewise copied from diffusers 0.36 for the same reason.
+        alphas_cumprod = scheduler.alphas_cumprod
+        t = int(timestep)
+        prev_t = t - scheduler.config.num_train_timesteps // scheduler.num_inference_steps
+        alpha_prod_t = alphas_cumprod[t]
+        alpha_prod_t_prev = alphas_cumprod[prev_t] if prev_t >= 0 else scheduler.final_alpha_cumprod
+        beta_prod_t = 1 - alpha_prod_t
+
+        pred_original_sample = (sample - beta_prod_t ** (0.5) * pred_noise) / alpha_prod_t ** (0.5)
+
+        variance = scheduler._get_variance(t, prev_t)
+        std_dev_t = eta * variance ** (0.5)
+
+        # The `- std_dev_t**2` is what keeps the marginal variance on the schedule as eta grows:
+        # whatever the stochastic term injects is taken back out of the deterministic direction.
+        pred_sample_direction = (1 - alpha_prod_t_prev - std_dev_t**2) ** (0.5) * pred_noise
+        mean = alpha_prod_t_prev ** (0.5) * pred_original_sample + pred_sample_direction
+
+        std = torch.as_tensor(std_dev_t, device=mean.device, dtype=mean.dtype).expand_as(mean)
+        return mean, std
 
     def _sample_initial_noise(
         self,
@@ -524,23 +646,249 @@ class DiffusionTrajectoryDecoder(nn.Module):
         scenario_tokens: Optional[Any],
         noise_group: int = 0,
     ) -> Dict[str, torch.Tensor]:
-        batch_size, num_modes = proposals.shape[:2]
+        """
+        The deployment sampler. One code path with the training rollout, on purpose.
+
+        This used to run its own ``scheduler.step()`` loop, which hardcodes ``eta=0`` -- so a Stage 3
+        config asking for ``ddim_sampling_eta=1.0`` trained one distribution and deployed another,
+        and the objective would have been optimizing a policy that is never run. Delegating means
+        eval samples from exactly the distribution ``chain_logprobs`` writes its density against.
+
+        At eta=0 this is bit-identical to the old loop: ``_ddim_step_stats`` reproduces
+        ``DDIMScheduler.step`` exactly there (tools/test_grpo_sampler.py [1]), and the stochastic
+        term is skipped. Every eta=0 number ever measured still reproduces.
+        """
+        return {
+            "proposals": self.sample_chain(
+                proposals,
+                vlm_hidden_state,
+                ego_status_feature,
+                scenario_tokens,
+                noise_group=noise_group,
+            )["proposals"]
+        }
+
+    @torch.no_grad()
+    def sample_chain(
+        self,
+        proposals: torch.Tensor,
+        vlm_hidden_state: Optional[torch.Tensor],
+        ego_status_feature: Optional[torch.Tensor],
+        scenario_tokens: Optional[Any],
+        noise_group: int = 0,
+        eta: Optional[float] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        One stochastic DDIM rollout, returning the whole chain so its log-prob can be recomputed.
+
+        The chain is detached on the way out and that is deliberate, not an oversight: the reward is
+        a non-differentiable simulator call, so the gradient cannot flow through the sampled
+        trajectory. It flows through ``log pi(x_{t-1} | x_t)`` instead, which
+        :meth:`chain_logprobs` recomputes on this fixed chain. Backpropagating through the sampler
+        into a black-box reward is the formulation that has no gradient at all.
+
+        Returns ``chain`` of shape ``[batch, steps + 1, modes, poses, 3]`` in the *normalized* delta
+        space the network operates in (``chain[:, 0]`` is x_T, ``chain[:, -1]`` is x_0), the
+        ``timesteps`` actually used, and the decoded ``proposals``.
+        """
         if self.noise_scheduler is None:
             raise RuntimeError("DDIM scheduler is not initialized.")
+        eta = self._sampling_eta if eta is None else float(eta)
+        batch_size, num_modes = proposals.shape[:2]
         self.noise_scheduler.set_timesteps(self._num_inference_steps, proposals.device)
+
         x = self._sample_initial_noise(
             batch_size, num_modes, proposals, scenario_tokens, noise_group=noise_group
         )
+        chain: List[torch.Tensor] = [x]
+        used_timesteps: List[torch.Tensor] = []
         for timestep_scalar in self.noise_scheduler.timesteps:
             timesteps = timestep_scalar.expand(batch_size).to(proposals.device)
             pred_noise = self._run_dit(x, proposals, timesteps, vlm_hidden_state, ego_status_feature)
-            x = self.noise_scheduler.step(
-                model_output=pred_noise,
-                timestep=timestep_scalar,
-                sample=x,
-            ).prev_sample
-        decoded_proposals = self._decode_sample(proposals, x)
-        return {"proposals": decoded_proposals}
+            mean, std = self._ddim_step_stats(x, timestep_scalar, pred_noise, eta)
+            x = mean if eta == 0.0 else mean + std * torch.randn_like(mean)
+            chain.append(x)
+            used_timesteps.append(timestep_scalar.to(proposals.device))
+
+        return {
+            "chain": torch.stack(chain, dim=1).detach(),
+            "timesteps": torch.stack(used_timesteps),
+            "proposals": self._decode_sample(proposals, x).detach(),
+        }
+
+    def chain_logprobs(
+        self,
+        chain: torch.Tensor,
+        timesteps: torch.Tensor,
+        proposals: torch.Tensor,
+        vlm_hidden_state: Optional[torch.Tensor],
+        ego_status_feature: Optional[torch.Tensor],
+        eta: Optional[float] = None,
+    ) -> torch.Tensor:
+        """
+        ``log pi(x_{t-1} | x_t)`` per denoising step, summed over poses and coordinates.
+
+        Returns ``[batch, steps, modes]``. This is the only gradient path in Stage 3: the chain is a
+        constant, and the network enters through the Gaussian mean (and, at eta>0, only through the
+        mean -- sigma is a function of the schedule and eta, not of the network).
+
+        The sigma used here is floored at ``grpo_min_logprob_std``. Without it the last DDIM step,
+        whose true variance is ~0, contributes a log-density of order ``-log(1e-10)`` that swamps
+        every other step while carrying no information about the policy.
+        """
+        eta = self._sampling_eta if eta is None else float(eta)
+        if eta <= 0.0:
+            raise ValueError(
+                "chain_logprobs needs eta > 0: at eta=0 each DDIM step is a Dirac delta and the "
+                "per-step density is undefined. Set agent.config.ddim_sampling_eta > 0."
+            )
+        if self.noise_scheduler is None:
+            raise RuntimeError("DDIM scheduler is not initialized.")
+        # `_ddim_step_stats` reads `scheduler.num_inference_steps` to find the previous timestep, and
+        # that attribute only exists once `set_timesteps` has run. Idempotent, so calling it here
+        # keeps this method usable without a preceding `sample_chain` on the same module.
+        self.noise_scheduler.set_timesteps(self._num_inference_steps, chain.device)
+        batch_size = chain.shape[0]
+        logprobs: List[torch.Tensor] = []
+        for step_idx, timestep_scalar in enumerate(timesteps):
+            x_t = chain[:, step_idx]
+            x_prev = chain[:, step_idx + 1]
+            step_timesteps = timestep_scalar.expand(batch_size).to(chain.device)
+            pred_noise = self._run_dit(
+                x_t, proposals, step_timesteps, vlm_hidden_state, ego_status_feature
+            )
+            mean, std = self._ddim_step_stats(x_t, timestep_scalar, pred_noise, eta)
+            std = std.clamp_min(self._min_logprob_std)
+            logprob = -0.5 * (((x_prev - mean) / std) ** 2) - std.log() - 0.5 * _LOG_TWO_PI
+            logprobs.append(logprob.sum(dim=(-2, -1)))
+        return torch.stack(logprobs, dim=1)
+
+    def _forward_train_grpo(
+        self,
+        proposals: torch.Tensor,
+        vlm_hidden_state: Optional[torch.Tensor],
+        ego_status_feature: Optional[torch.Tensor],
+        scenario_tokens: Optional[Any],
+    ) -> Dict[str, torch.Tensor]:
+        """
+        ``K`` on-policy rollouts of the deployment sampler, folded into one pass.
+
+        The group is ``K`` draws of the *same* proposal, not the 64 proposals: those 64 are 64
+        conditionings, so ranking them against each other ranks conditionings and no per-draw
+        policy gradient can act on it. Ranking one anchor's ``K`` draws is the comparison the
+        advantage can express.
+
+        Why one call instead of ``K``. A mode is an independent query row in ``_run_dit`` -- self
+        attention spans only the 8 pose tokens and the cross attention context is shared -- so the
+        ``K`` draws are just ``K * num_modes`` rows of a single rollout. That keeps the denoising
+        loop at ``num_inference_steps`` iterations instead of ``K`` times that.
+
+        In train mode ``_sample_initial_noise`` returns unseeded noise, so the ``K`` draws are i.i.d.
+        This is what on-policy needs; the seeded-per-token path is the eval/RWR behaviour.
+        """
+        batch_size, num_modes = proposals.shape[:2]
+        group_size = self._grpo_group_size
+        anchors = proposals[:, None].expand(-1, group_size, -1, -1, -1).reshape(
+            batch_size, group_size * num_modes, self._num_poses, 3
+        )
+        try:
+            rollout = self.sample_chain(
+                anchors, vlm_hidden_state, ego_status_feature, scenario_tokens
+            )
+        finally:
+            # Same AMP weight-cache hazard as `_sample_for_reward`: the fp16 copies autocast made
+            # under `no_grad` carry no grad_fn, and the log-prob pass that follows would inherit
+            # them and lose the gradient to every nn.Linear in this decoder.
+            torch.clear_autocast_cache()
+        chain = rollout["chain"]
+        chain_len = chain.shape[1]
+        return {
+            "grpo_group_proposals": rollout["proposals"].reshape(
+                batch_size, group_size, num_modes, self._num_poses, 3
+            ),
+            "grpo_chain": chain.reshape(
+                batch_size, chain_len, group_size, num_modes, self._num_poses, 3
+            ),
+            "grpo_timesteps": rollout["timesteps"],
+        }
+
+    def _reference_decoder(self) -> "DiffusionTrajectoryDecoder":
+        """
+        Frozen copy of this decoder as it was before the first optimizer step, for the BC anchor.
+
+        Built lazily on first use rather than in ``__init__`` because the Stage 2 weights are loaded
+        after construction -- a copy taken in ``__init__`` would freeze the random init.
+
+        Held in a list so ``nn.Module.__setattr__`` does not register it as a submodule. Registering
+        it would put it in ``parameters()`` (hence the optimizer), in ``state_dict()`` (doubling the
+        checkpoint) and in DDP's parameter scan (where its never-used grads would stall the
+        allreduce).
+        """
+        if not self._reference:
+            reference = copy.deepcopy(self)
+            reference._reference = []
+            for parameter in reference.parameters():
+                parameter.requires_grad_(False)
+            self._reference = [reference]
+        return self._reference[0]
+
+    def grpo_bc_logprobs(
+        self,
+        proposals: torch.Tensor,
+        vlm_hidden_state: Optional[torch.Tensor],
+        ego_status_feature: Optional[torch.Tensor],
+        scenario_tokens: Optional[Any],
+    ) -> torch.Tensor:
+        """
+        ``log pi(teacher chain)`` under the live policy, ``[batch, steps, kept_modes]``.
+
+        The leash on the policy gradient: the teacher is the frozen Stage 2 decoder, and maximizing
+        this keeps the live policy from walking off the manifold the reward is only defined on. It is
+        the same term recogdrive calls ``bc_loss`` and runs at ``bc_coeff=0.1``.
+
+        Evaluated on a fresh random subset of the modes each step. The anchor is a leash, not the
+        objective, and the mean over a random ``bc_num_modes`` of the 64 is an unbiased estimate of
+        the mean over all 64 at a fraction of the cost.
+        """
+        num_modes = proposals.shape[1]
+        keep = min(self._grpo_bc_num_modes, num_modes)
+        index = torch.randperm(num_modes, device=proposals.device)[:keep]
+        anchors = proposals[:, index]
+        reference = self._reference_decoder()
+        try:
+            teacher = reference.sample_chain(
+                anchors, vlm_hidden_state, ego_status_feature, scenario_tokens
+            )
+        finally:
+            torch.clear_autocast_cache()
+        return self.chain_logprobs(
+            teacher["chain"],
+            teacher["timesteps"],
+            anchors,
+            vlm_hidden_state,
+            ego_status_feature,
+        )
+
+    def grpo_logprobs(
+        self,
+        chain: torch.Tensor,
+        timesteps: torch.Tensor,
+        anchors: torch.Tensor,
+        vlm_hidden_state: Optional[torch.Tensor],
+        ego_status_feature: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """
+        Log-prob of the ``K`` *selected* chains, ``[batch, steps, K]``.
+
+        ``chain`` is ``[batch, steps + 1, K, poses, 3]`` and ``anchors`` ``[batch, K, poses, 3]``,
+        already reduced to the one mode the frozen scorer deployed in each draw. Restricting the
+        gradient pass to those ``K`` rows rather than all ``K * 64`` is not an approximation: the
+        reward is the score of the deployed trajectory, so the other 63 modes of a draw appear in no
+        term of the objective.
+        """
+        return self.chain_logprobs(
+            chain, timesteps, anchors, vlm_hidden_state, ego_status_feature
+        )
 
     def _forward_train_flow_matching(
         self,
@@ -602,6 +950,19 @@ class DiffusionTrajectoryDecoder(nn.Module):
         scenario_tokens = context_features.get("scenario_token")
 
         if self.training:
+            if self._grpo_enabled:
+                rollout = self._forward_train_grpo(
+                    proposals, vlm_hidden_state, ego_status_feature, scenario_tokens
+                )
+                # Draw 0 is an ordinary on-policy draw like every other one -- unlike RWR there is
+                # no seeded "deployment" group here, because on-policy sampling requires the draws
+                # be i.i.d. It keeps `train/score` reported on a real deployment draw, and carries
+                # no gradient: the learning signal is `grpo_logprobs`, computed later on the chain.
+                rollout["proposals"] = rollout["grpo_group_proposals"][:, 0]
+                # The model needs the anchors to recompute log-probs, and they are the AR proposals
+                # this decoder was conditioned on -- already detached by the caller.
+                rollout["grpo_anchors"] = proposals
+                return rollout
             if self._rwr_enabled:
                 sampled = self._sample_for_reward(
                     proposals, vlm_hidden_state, ego_status_feature, scenario_tokens
@@ -639,6 +1000,22 @@ class DiffusionTrajectoryDecoder(nn.Module):
             )
 
         if self._diffusion_type == "ddim":
+            if self._noise_group_diagnostic >= 2:
+                groups = [
+                    self._forward_test_ddim(
+                        proposals,
+                        vlm_hidden_state,
+                        ego_status_feature,
+                        scenario_tokens,
+                        noise_group=group_idx,
+                    )["proposals"]
+                    for group_idx in range(self._noise_group_diagnostic)
+                ]
+                return {
+                    # Group 0 is the deployment draw, so `score` is unchanged by the diagnostic.
+                    "proposals": groups[0],
+                    "noise_group_proposals": torch.stack(groups, dim=1),
+                }
             return self._forward_test_ddim(
                 proposals,
                 vlm_hidden_state,

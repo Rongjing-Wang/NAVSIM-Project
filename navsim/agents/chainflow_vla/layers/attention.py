@@ -67,18 +67,45 @@ class Attention(nn.Module):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         rotary_embedder: Optional[nn.Module] = None,
+        context_repeat: int = 1,
     ) -> torch.Tensor:
+        """``context_repeat`` > 1 says ``encoder_hidden_states`` holds one sequence per that many
+        query sequences, which the caller would otherwise have had to repeat itself.
+
+        Attention treats query rows independently, so folding those repeats into the query axis is
+        the same arithmetic -- but ``to_k``/``to_v`` then run once per distinct context instead of
+        once per copy, and the projected keys are never materialised ``context_repeat`` times.
+        """
         batch_size, query_tokens, _ = hidden_states.shape
         context = hidden_states if encoder_hidden_states is None else encoder_hidden_states
         is_self_attention = encoder_hidden_states is None
+
+        if context_repeat > 1:
+            if is_self_attention:
+                raise ValueError("context_repeat needs a cross-attention context.")
+            if attention_mask is not None:
+                raise ValueError("context_repeat does not support an attention mask.")
+            if batch_size != context.shape[0] * context_repeat:
+                raise ValueError(
+                    f"query batch {batch_size} is not {context_repeat}x the context batch "
+                    f"{context.shape[0]}."
+                )
 
         q = (
             self.to_q(hidden_states)
             .view(batch_size, query_tokens, self.num_heads, self.head_dim)
             .transpose(1, 2)
         )
-        k = self.to_k(context).view(batch_size, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.to_v(context).view(batch_size, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = (
+            self.to_k(context)
+            .view(context.shape[0], -1, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.to_v(context)
+            .view(context.shape[0], -1, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
 
         q = self.q_norm(q)
         k = self.k_norm(k)
@@ -89,6 +116,15 @@ class Attention(nn.Module):
             q = (q * cos) + (rotate_half(q) * sin)
             if is_self_attention:
                 k = (k * cos) + (rotate_half(k) * sin)
+
+        if context_repeat > 1:
+            # Rotary is applied above, on the unfolded query positions, so the fold is safe here.
+            # The caller's repeats are the leading axis, matching how they were expanded.
+            q = (
+                q.view(context.shape[0], context_repeat, self.num_heads, query_tokens, self.head_dim)
+                .transpose(1, 2)
+                .reshape(context.shape[0], self.num_heads, context_repeat * query_tokens, self.head_dim)
+            )
 
         if hasattr(F, "scaled_dot_product_attention"):
             x = F.scaled_dot_product_attention(
@@ -105,6 +141,13 @@ class Attention(nn.Module):
             attn_probs = attn_scores.softmax(dim=-1)
             attn_probs = F.dropout(attn_probs, p=self.to_out[-1].p, training=self.training)
             x = torch.matmul(attn_probs, v)
+
+        if context_repeat > 1:
+            x = (
+                x.view(context.shape[0], self.num_heads, context_repeat, query_tokens, self.head_dim)
+                .transpose(1, 2)
+                .reshape(batch_size, self.num_heads, query_tokens, self.head_dim)
+            )
 
         x = x.transpose(1, 2).reshape(batch_size, query_tokens, self.inner_dim)
         return self.to_out(x)

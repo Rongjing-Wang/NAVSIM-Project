@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Tuple
 
 from nuplan.common.actor_state.state_representation import StateSE2, TimePoint
 from nuplan.common.actor_state.ego_state import EgoState
-from nuplan.common.geometry.convert import relative_to_absolute_poses
+from nuplan.common.geometry.convert import matrix_from_pose, relative_to_absolute_poses
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 from nuplan.planning.simulation.trajectory.interpolated_trajectory import InterpolatedTrajectory
 from nuplan.planning.simulation.planner.ml_planner.transform_utils import (
@@ -20,6 +20,7 @@ from navsim.planning.simulation.planner.pdm_planner.utils.pdm_array_representati
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import (
     EgoAreaIndex,
     MultiMetricIndex,
+    StateIndex,
     WeightedMetricIndex,
 )
 from navsim.planning.metric_caching.metric_cache import MetricCache
@@ -82,6 +83,118 @@ def get_trajectory_as_array(
     trajectory_ego_states: List[EgoState] = trajectory.get_state_at_times(time_points)
 
     return ego_states_to_state_array(trajectory_ego_states)
+
+
+def transform_trajectories_as_array(
+    poses: npt.NDArray[np.float32],
+    initial_ego_state: EgoState,
+    future_sampling: TrajectorySampling,
+    proposal_sampling: TrajectorySampling,
+) -> npt.NDArray[np.float64]:
+    """
+    Batched equivalent of transform_trajectory + get_trajectory_as_array over the proposal axis.
+
+    The per-proposal path spends 104 of its 133 ms/sample building 2624 EgoState objects (one per
+    interpolated pose) and reading them straight back out into an array, for a result whose only
+    consumer -- BatchLQRTracker -- reads X/Y/HEADING and nothing else (batch_lqr.py:218-220,251).
+    Since the knot times and the query times are the same for every proposal, the interpolation
+    reduces to one set of shared weights applied along a batch axis.
+
+    This reproduces the original arithmetic operation for operation, including two things that look
+    like they could be skipped but are observable: the rear-axle -> center -> rear-axle round trip
+    inside CarFootprint (which perturbs x/y by an ulp of the global coordinate), and scipy's
+    interp1d slope form. Bit-exactness is asserted by tools/check_transform_equivalence.py.
+
+    :param poses: (n_proposals, n_poses, 3) trajectories in ego frame
+    :param initial_ego_state: nuPlan's ego state object
+    :param future_sampling: sampling of `poses`
+    :param proposal_sampling: sampling to interpolate onto
+    :return: (n_proposals, proposal_sampling.num_poses + 1, StateIndex.size()) array
+    """
+    n_proposals, n_poses = poses.shape[0], poses.shape[1]
+    timesteps = _get_fixed_timesteps(initial_ego_state, future_sampling.time_horizon, future_sampling.interval_length)
+
+    origin = initial_ego_state.rear_axle
+    # CarFootprint stores the center and derives the rear axle back from it, so every pose that goes
+    # through an EgoState comes out as (x + d*cos) - d*cos rather than x.
+    rear_axle_to_center = initial_ego_state.car_footprint.rear_axle_to_center_dist
+
+    # relative_to_absolute_poses: origin_transform @ per-pose transform, flattened over proposals.
+    relative_poses = np.asarray(poses, dtype=np.float64).reshape(-1, 3)
+    cos_relative, sin_relative = np.cos(relative_poses[:, 2]), np.sin(relative_poses[:, 2])
+    relative_transforms = np.zeros((len(relative_poses), 3, 3), dtype=np.float64)
+    relative_transforms[:, 0, 0] = cos_relative
+    relative_transforms[:, 0, 1] = -sin_relative
+    relative_transforms[:, 0, 2] = relative_poses[:, 0]
+    relative_transforms[:, 1, 0] = sin_relative
+    relative_transforms[:, 1, 1] = cos_relative
+    relative_transforms[:, 1, 2] = relative_poses[:, 1]
+    relative_transforms[:, 2, 2] = 1.0
+
+    absolute_transforms = matrix_from_pose(origin) @ relative_transforms
+    absolute_headings = np.arctan2(absolute_transforms[:, 1, 0], absolute_transforms[:, 0, 0])
+    cos_absolute, sin_absolute = np.cos(absolute_headings), np.sin(absolute_headings)
+
+    knot_times = np.empty(n_poses + 1, dtype=np.int64)
+    knot_times[0] = initial_ego_state.time_point.time_us
+    knot_times[1:] = [int(timestep * 1e6) for timestep in timesteps]
+
+    # InterpolatedTrajectory splits each state into 8 linear channels and 1 angular channel; the
+    # velocity/acceleration/steering channels of the predicted poses are all zero by construction.
+    linear_knots = np.zeros((n_proposals, n_poses + 1, 8), dtype=np.float64)
+    linear_knots[:, :, 0] = knot_times
+    linear_knots[:, 0, 1] = origin.x
+    linear_knots[:, 0, 2] = origin.y
+    linear_knots[:, 0, 3] = initial_ego_state.dynamic_car_state.rear_axle_velocity_2d.x
+    linear_knots[:, 0, 4] = initial_ego_state.dynamic_car_state.rear_axle_velocity_2d.y
+    linear_knots[:, 0, 5] = initial_ego_state.dynamic_car_state.rear_axle_acceleration_2d.x
+    linear_knots[:, 0, 6] = initial_ego_state.dynamic_car_state.rear_axle_acceleration_2d.y
+    linear_knots[:, 0, 7] = initial_ego_state.tire_steering_angle
+    linear_knots[:, 1:, 1] = (
+        (absolute_transforms[:, 0, 2] + rear_axle_to_center * cos_absolute) - rear_axle_to_center * cos_absolute
+    ).reshape(n_proposals, n_poses)
+    linear_knots[:, 1:, 2] = (
+        (absolute_transforms[:, 1, 2] + rear_axle_to_center * sin_absolute) - rear_axle_to_center * sin_absolute
+    ).reshape(n_proposals, n_poses)
+
+    angular_knots = np.empty((n_proposals, n_poses + 1), dtype=np.float64)
+    angular_knots[:, 0] = origin.heading
+    angular_knots[:, 1:] = absolute_headings.reshape(n_proposals, n_poses)
+    angular_knots = np.unwrap(angular_knots, axis=-1)
+
+    times_s = np.arange(
+        0.0,
+        proposal_sampling.time_horizon + proposal_sampling.interval_length,
+        proposal_sampling.interval_length,
+    )
+    times_s += initial_ego_state.time_point.time_s
+    times_us = np.clip([int(time_s * 1e6) for time_s in times_s], knot_times[0], knot_times[-1])
+
+    # scipy's interp1d._call_linear, whose lo/hi/slope are shared by every proposal.
+    hi = np.searchsorted(knot_times, times_us).clip(1, n_poses)
+    lo = hi - 1
+    intervals = (knot_times[hi] - knot_times[lo])[None, :, None]
+    offsets = (times_us - knot_times[lo])[None, :, None]
+
+    linear_states = (linear_knots[:, hi] - linear_knots[:, lo]) / intervals * offsets + linear_knots[:, lo]
+    angular_states = (angular_knots[:, hi] - angular_knots[:, lo]) / intervals[..., 0] * offsets[
+        ..., 0
+    ] + angular_knots[:, lo]
+    headings = (angular_states - -np.pi) % (2 * np.pi) + -np.pi
+    cos_headings, sin_headings = np.cos(headings), np.sin(headings)
+
+    states = np.zeros((n_proposals, len(times_us), StateIndex.size()), dtype=np.float64)
+    states[..., StateIndex.X] = (
+        linear_states[..., 1] + rear_axle_to_center * cos_headings
+    ) - rear_axle_to_center * cos_headings
+    states[..., StateIndex.Y] = (
+        linear_states[..., 2] + rear_axle_to_center * sin_headings
+    ) - rear_axle_to_center * sin_headings
+    states[..., StateIndex.HEADING] = headings
+    states[..., StateIndex.VELOCITY_2D] = linear_states[..., 3:5]
+    states[..., StateIndex.ACCELERATION_2D] = linear_states[..., 5:7]
+    states[..., StateIndex.STEERING_ANGLE] = linear_states[..., 7]
+    return states
 
 
 def pdm_score(

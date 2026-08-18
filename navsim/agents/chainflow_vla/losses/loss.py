@@ -21,6 +21,7 @@ from navsim.agents.chainflow_vla.losses.task_loss import (
     compute_pdm_score_losses,
     compute_trajectory_diversity_bundle,
 )
+from navsim.agents.chainflow_vla.utils.utils import grpo_setting
 
 # Channel order of ``target_scores`` as packed by chainflow_vla/utils/pdm_score.py: noc, dac,
 # ego_progress, ttc, comfort, ddc, final. These three are the ones a swap must not give up --
@@ -64,6 +65,7 @@ class ChainFlowVLALoss(nn.Module):
         rwr_beta: float = 0.0,
         rwr_safe_frac_lo: float = 0.80,
         rwr_safe_frac_hi: float = 0.95,
+        grpo_weight: float = 0.0,
         **kwargs,
     ):
         super().__init__()
@@ -104,6 +106,11 @@ class ChainFlowVLALoss(nn.Module):
         # +0.001 above 0.98. 91% of that run's total loss came from the narrowest 21% of scenes.
         self.rwr_safe_frac_lo = float(rwr_safe_frac_lo)
         self.rwr_safe_frac_hi = float(rwr_safe_frac_hi)
+        self.grpo_weight = float(grpo_weight)
+        # Everything else GRPO needs is read off the agent config's `grpo` block in forward(), not
+        # duplicated here: the decoder reads the same block, and two copies of `group_size` or
+        # `bc_coef` that can disagree is how a sweep silently trains a different objective than it
+        # reports.
 
     @staticmethod
     def _scalar_zero_like_reference(ref: torch.Tensor) -> torch.Tensor:
@@ -475,6 +482,180 @@ class ChainFlowVLALoss(nn.Module):
             "rwr_scene_weight": scene_weight.mean(),
         }
 
+    @staticmethod
+    def _split_grpo_scoring(scoring: Dict[str, Any], num_modes: int) -> Dict[str, Any]:
+        """
+        Peel the ``K`` GRPO rewards off the tail of a scoring call that also covered the pool.
+
+        The ``K`` selected trajectories are appended to the ``num_modes`` deployed proposals and
+        simulated in one call. The simulator's dominant per-call cost is loading and rebuilding the
+        metric cache, which is per scene and not per proposal, so one call of ``num_modes + K``
+        costs far less than two calls of ``num_modes`` and ``K``.
+        """
+        target_scores = scoring.get("target_scores")
+        if target_scores is None:
+            return scoring
+        out = dict(scoring)
+        out["grpo_target_scores"] = target_scores[:, num_modes:]
+        for key in ("target_scores", "gt_states", "gt_valid", "gt_ego_areas"):
+            value = out.get(key)
+            if value is not None:
+                out[key] = value[:, :num_modes]
+        out["final_scores"] = scoring["final_scores"][:, :num_modes]
+        out["best_scores"] = out["final_scores"].amax(dim=1)
+        return out
+
+    @staticmethod
+    def _zeroed_grpo_outputs(zero: torch.Tensor) -> Dict[str, torch.Tensor]:
+        z = zero
+        return {
+            "grpo_loss": z,
+            "grpo_policy_loss": z,
+            "grpo_bc_loss": z,
+            "grpo_reward": z,
+            "grpo_reward_std": z,
+            "grpo_best_lift": z,
+            "grpo_active_frac": z,
+            "grpo_advantage": z,
+            "grpo_logprob": z,
+            "grpo_mode_stability": z,
+            "grpo_deployed_score": z,
+        }
+
+    def _grpo_loss_bundle(
+        self,
+        pred: Dict[str, Any],
+        scoring: Dict[str, Any],
+        config: Any,
+        zero: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Policy gradient on the ``K`` draws of one scene, plus a BC leash to the frozen policy.
+
+        The reward of a draw is the true PDM score of the one trajectory the frozen scorer deploys
+        for it, so the objective is the deployed metric by construction. Scoring all 64 proposals of
+        each draw instead would optimize the *pool mean*, which is the objective the earlier pool-RWR
+        run lost 0.0137 on (0.9348 vs 0.9485).
+
+        The advantage is a draw's reward minus its own group's mean, over its own group's std. What
+        makes that non-degenerate is not a positive best-of-K lift -- ``E[r_k] = E[r_0]`` for i.i.d.
+        draws, so the mean lift is ~0 by construction and was measured at -0.0003. It is the
+        *within-group std*, measured at 0.0062 over 300 navtrain scenes. ``grpo_reward_std`` is
+        therefore the diagnostic that decides whether this stage can learn at all: if it goes to
+        zero the sampler has collapsed and no learning rate will help.
+
+        No importance ratio and no PPO clip. The chain is resampled from the current policy every
+        step, so the ratio is identically 1 and the clip would be a no-op. The BC anchor bounds the
+        update instead -- and unlike a KL penalty it is a *distillation* term, which is what
+        recogdrive's working Stage 3 uses at ``bc_coeff=0.1``.
+
+        The denoising discount follows recogdrive: step ``i`` of ``n`` is scaled by
+        ``gamma^(n-1-i)``, so the last step keeps 1.0 and the earliest is damped hardest. The late
+        steps are the ones that fix x_0; the earliest sit at near-pure noise where the step is almost
+        independent of the reward, and including them at full weight is variance with no signal.
+        """
+        logprobs = pred.get("grpo_logprobs")
+        target_scores = scoring.get("grpo_target_scores")
+        if self.grpo_weight == 0.0 or logprobs is None or target_scores is None:
+            return self._zeroed_grpo_outputs(zero)
+
+        grpo_cfg = getattr(config, "grpo", None) or {}
+        progress_weight = float(grpo_setting(grpo_cfg, "reward_progress_weight", 5.0))
+        advantage_eps = float(grpo_setting(grpo_cfg, "advantage_eps", 1e-4))
+        drop_degenerate = bool(grpo_setting(grpo_cfg, "drop_degenerate_groups", True))
+        gamma = float(grpo_setting(grpo_cfg, "gamma_denoising", 1.0))
+        clamp_lo, clamp_hi = grpo_setting(grpo_cfg, "logprob_clamp", (-20.0, 5.0))
+        bc_coef = float(grpo_setting(grpo_cfg, "bc_coef", 0.0))
+
+        batch_size, num_steps, group_size = logprobs.shape
+        num_poses = pred["grpo_selected_trajectory"].shape[-2]
+        # `chain_logprobs` sums the log density over poses and coordinates; dividing by that count
+        # makes `logprob_clamp` a per-dimension bound, which is the scale the config's numbers were
+        # reasoned about (a matched sample at the 0.1 sigma floor sits at +1.38 per dim).
+        num_dims = float(num_poses * 3)
+        per_dim = (logprobs / num_dims).clamp(min=float(clamp_lo), max=float(clamp_hi))
+
+        with torch.no_grad():
+            scores = target_scores.detach().to(per_dim.dtype)
+            # Reward-only knobs, defaulting to the deployment ratio. They exist because
+            # `config.ttc`/`config.comfort` are also the scorer head's argmax weights
+            # (decoders/decoder_score/score.py:302), so retuning those would change which
+            # trajectory gets deployed -- the reward's subject, not just its weighting.
+            weight_ttc = float(
+                grpo_setting(grpo_cfg, "reward_ttc_weight", float(getattr(config, "ttc", 5.0)))
+            )
+            weight_comfort = float(
+                grpo_setting(
+                    grpo_cfg, "reward_comfort_weight", float(getattr(config, "comfort", 2.0))
+                )
+            )
+            # Same multiplicative-times-weighted-average shape as `_aggregate_scores`, with progress
+            # reweighted: over 300 navtrain scenes the oracle pick beats the deployed pick by
+            # +0.0388 on ego_progress and by <=0.0033 on every other sub-metric, so progress is the
+            # only channel with headroom left to buy.
+            reward = (
+                scores[..., 0]
+                * scores[..., 1]
+                * (
+                    progress_weight * scores[..., 2]
+                    + weight_ttc * scores[..., 3]
+                    + weight_comfort * scores[..., 4]
+                )
+                / (progress_weight + weight_ttc + weight_comfort)
+            )
+
+            reward_mean = reward.mean(dim=1, keepdim=True)
+            reward_std = reward.std(dim=1, keepdim=True)
+            # A group whose K draws all score alike gets 0/eps = 0 here, so it contributes no
+            # gradient regardless of `drop_degenerate_groups`. The flag only decides whether it also
+            # shrinks the denominator -- averaging zeros in would make the update size depend on how
+            # many easy scenes the batch happened to draw, and 61.7% of navtrain scenes have no gap.
+            advantage = (reward - reward_mean) / (reward_std + advantage_eps)
+            active = (reward_std.squeeze(1) > 1e-6).to(per_dim.dtype)
+            if drop_degenerate:
+                advantage = advantage * active[:, None]
+                group_denominator = active.sum().clamp_min(1.0)
+            else:
+                group_denominator = torch.as_tensor(
+                    float(batch_size), device=per_dim.device, dtype=per_dim.dtype
+                )
+            step_index = torch.arange(num_steps, device=per_dim.device, dtype=per_dim.dtype)
+            discount = gamma ** (num_steps - 1 - step_index)
+
+        weighted = per_dim * advantage[:, None, :] * discount[None, :, None]
+        policy_loss = -weighted.sum() / (group_denominator * group_size * num_steps)
+
+        bc_logprobs = pred.get("grpo_bc_logprobs")
+        if bc_coef > 0.0 and bc_logprobs is not None:
+            bc_per_dim = (bc_logprobs / num_dims).clamp(min=float(clamp_lo), max=float(clamp_hi))
+            bc_loss = -bc_per_dim.mean()
+        else:
+            bc_loss = zero
+
+        with torch.no_grad():
+            selected = pred.get("grpo_selected_idx")
+            mode_stability = (
+                (selected == selected[:, :1]).to(per_dim.dtype).mean()
+                if selected is not None
+                else zero
+            )
+        return {
+            "grpo_loss": policy_loss + bc_coef * bc_loss,
+            "grpo_policy_loss": policy_loss.detach(),
+            "grpo_bc_loss": bc_loss.detach(),
+            "grpo_reward": reward.mean(),
+            # The precondition. Zero here means the stage cannot learn, whatever the loss says.
+            "grpo_reward_std": reward_std.mean(),
+            "grpo_best_lift": (reward.amax(dim=1) - reward[:, 0]).mean(),
+            "grpo_active_frac": active.mean(),
+            "grpo_advantage": advantage.abs().mean(),
+            "grpo_logprob": per_dim.detach().mean(),
+            "grpo_mode_stability": mode_stability,
+            # The real deployed metric of draw 0, comparable to `score` -- unlike the reweighted
+            # reward above, which is not a PDM score.
+            "grpo_deployed_score": scores[:, 0, -1].mean(),
+        }
+
     def _rwr_scene_weight(
         self,
         target_scores: Optional[torch.Tensor],
@@ -578,20 +759,33 @@ class ChainFlowVLALoss(nn.Module):
             self.training
             and not bool(getattr(config, "train_scorer", True))
             and self.rwr_weight == 0.0
+            and self.grpo_weight == 0.0
         )
         # Stage4 asks for the reward on every sample of every mode's group, not just on the
         # deployed set, because that comparison is the whole learning signal. Scoring cost is
         # linear in the number of samples, so this is the step's dominant cost.
         group_proposals = pred.get("rwr_group_proposals")
+        # Stage3 needs the reward on only the K trajectories the frozen scorer deploys -- one per
+        # draw -- so they ride along on the same call as the pool and the simulator cost goes up by
+        # K/num_modes, not by K.
+        grpo_selected = pred.get("grpo_selected_trajectory")
+        if group_proposals is not None:
+            scored_proposals = group_proposals.flatten(1, 2)
+        elif grpo_selected is not None:
+            scored_proposals = torch.cat([proposals, grpo_selected], dim=1)
+        else:
+            scored_proposals = proposals
         scoring = self._invoke_scoring(
             None if skip_score_branch else scoring_function,
             targets,
-            proposals if group_proposals is None else group_proposals.flatten(1, 2),
+            scored_proposals,
         )
         if group_proposals is not None:
             scoring = self._split_group_scoring(
                 scoring, group_proposals.shape[1], proposals.shape[1]
             )
+        elif grpo_selected is not None:
+            scoring = self._split_grpo_scoring(scoring, proposals.shape[1])
 
         trajectory_outputs = compute_trajectory_diversity_bundle(
             proposals,
@@ -608,6 +802,7 @@ class ChainFlowVLALoss(nn.Module):
             pred, scoring, zero, getattr(config, "rl_residual_bound", None)
         )
         rwr_outputs = self._rwr_loss_bundle(pred, scoring, zero)
+        grpo_outputs = self._grpo_loss_bundle(pred, scoring, config, zero)
         agent_loss_outputs = self._agent_loss_bundle(targets, pred, zero)
         bev_semantic_loss = self._bev_semantic_loss(targets, pred, zero)
 
@@ -637,6 +832,7 @@ class ChainFlowVLALoss(nn.Module):
             + self.diffusion_trajectory_loss_weight * diffusion_trajectory_loss
             + self.rl_weight * rl_outputs["rl_loss"]
             + self.rwr_weight * rwr_outputs["rwr_loss"]
+            + self.grpo_weight * grpo_outputs["grpo_loss"]
         )
         score, best_score = self._proposal_quality_metrics(pred, scoring, zero)
 
@@ -655,5 +851,6 @@ class ChainFlowVLALoss(nn.Module):
         loss_dict.update(pdm_score_outputs)
         loss_dict.update(rl_outputs)
         loss_dict.update(rwr_outputs)
+        loss_dict.update(grpo_outputs)
 
         return loss_dict

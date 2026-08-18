@@ -3,7 +3,8 @@ from typing import Any, Dict, Optional
 import torch
 import torch.nn as nn
 
-from navsim.agents.chainflow_vla.utils import pylogger
+from navsim.agents.chainflow_vla.utils import forward_timing, pylogger
+from navsim.agents.chainflow_vla.utils.utils import grpo_setting
 
 from navsim.agents.chainflow_vla.layers.transformer import TransformerLayer
 from navsim.agents.chainflow_vla.decoders.decoder_traj.ar import AutoregressiveTrajectoryDecoder
@@ -21,6 +22,8 @@ class TrajectoryDecoder(nn.Module):
         self._proposal_num = config.proposal_num
         self._use_diffusion_decoder = bool(getattr(config, "use_diffusion_decoder", False))
         self._rwr_enabled = bool(getattr(config, "rwr_enabled", False))
+        grpo_cfg = getattr(config, "grpo", None) or {}
+        self._grpo_enabled = bool(grpo_setting(grpo_cfg, "enabled", False))
 
         self.init_feature = nn.Embedding(config.proposal_num, config.tf_d_model)
 
@@ -42,13 +45,13 @@ class TrajectoryDecoder(nn.Module):
 
     def train(self, mode: bool = True):
         """
-        Under reward-weighted regression the AR path stays in eval mode even inside
+        Under reward-weighted regression and under GRPO the AR path stays in eval mode even inside
         training_step. The reward is computed on samples drawn by the deployment sampler, and
         those samples are conditioned on the AR anchors -- with dropout live the anchors move by
         up to 0.05 m, so the objective would improve a distribution that never occurs at
-        deployment. The AR path is frozen in this stage regardless, so eval mode costs nothing.
+        deployment. The AR path is frozen in these stages regardless, so eval mode costs nothing.
         """
-        if not self._rwr_enabled:
+        if not (self._rwr_enabled or self._grpo_enabled):
             return super().train(mode)
         super().train(False)
         self.diffusion_decoder.train(mode)
@@ -76,7 +79,8 @@ class TrajectoryDecoder(nn.Module):
             proposals = self.ar_decoders[i + 1](tokens, scene_features, ego_status_last)
             proposal_list.append(proposals)
         proposals = proposal_list[-1]
-        
+        forward_timing.mark("ar_refine")
+
         if self._use_diffusion_decoder:
             diffusion_aux_list: list = []
             group_proposals = None
@@ -89,10 +93,12 @@ class TrajectoryDecoder(nn.Module):
             gt_trajectory = (targets or {}).get("trajectory") if self.training else None
 
             diff_result = self.diffusion_decoder(context_features, gt_trajectory)
+            forward_timing.mark("diffusion")
             proposals = diff_result["proposals"]
             # Stage4 only. Not an aux entry: the loss has to hand these to the simulator, which is
             # the one place the reward for a mode's alternative samples can come from.
             group_proposals = diff_result.get("rwr_group_proposals")
+            noise_group_proposals = diff_result.get("noise_group_proposals")
 
             aux_keys = (
                 "pred_delta_normed",
@@ -115,5 +121,19 @@ class TrajectoryDecoder(nn.Module):
             output["diffusion_aux_list"] = diffusion_aux_list
             if group_proposals is not None:
                 output["rwr_group_proposals"] = group_proposals
+            if noise_group_proposals is not None:
+                output["noise_group_proposals"] = noise_group_proposals
+            # The GRPO rollout: the K draws' decoded proposals, the whole denoising chain they came
+            # from, its timesteps, and the AR anchors they were conditioned on. The model reduces
+            # them to the one deployed mode per draw before any gradient is taken.
+            for key in ("grpo_group_proposals", "grpo_chain", "grpo_timesteps", "grpo_anchors"):
+                if key in diff_result:
+                    output[key] = diff_result[key]
 
         return output
+
+    def grpo_logprobs(self, *args, **kwargs) -> torch.Tensor:
+        return self.diffusion_decoder.grpo_logprobs(*args, **kwargs)
+
+    def grpo_bc_logprobs(self, *args, **kwargs) -> torch.Tensor:
+        return self.diffusion_decoder.grpo_bc_logprobs(*args, **kwargs)
