@@ -22,7 +22,11 @@ export NAVSIM_METRIC_CACHE_ROOT="${NAVSIM_METRIC_CACHE_ROOT:-${NAVSIM_EXP_ROOT}}
 AGENT="${AGENT:-chainflow_vla_stage2}"
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-${TRAIN_RUN_SUBDIR:-${AGENT}}}"
 TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtrainval}"
-GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
+# Default to every GPU the CUDA runtime can actually open. `nvidia-smi -L` is the wrong source
+# here: it lists what the driver exposes, which inside a pod can exceed what this process may
+# use, and pl.Trainer validates against torch.cuda.device_count(). The tools/run_train_*.sh
+# wrappers resolve this before calling us (tools/env.sh: resolve_gpu_count).
+GPUS_PER_NODE="${GPUS_PER_NODE:-$("${PYTHON_BIN}" -c 'import torch; print(torch.cuda.device_count())')}"
 
 cmd=(
   "${PYTHON_BIN}"

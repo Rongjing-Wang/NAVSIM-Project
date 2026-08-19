@@ -178,3 +178,10 @@ enable_ray: null
 
 progress_bar: false # default progress bar. if false replace by a console print every N iterations
 console_log_every_n_steps: 100
+
+# Keep a second checkpoint tracking the best `val/score_epoch` -- the true PDM score of the deployed
+# trajectory (see AgentLightningModule.validation_step), not a loss. Needs
+# trainer.params.limit_val_batches > 0, which is 0.0 in default_training.yaml, so leave this false
+# unless validation is actually on: the monitor would otherwise look for a metric nothing logs.
+# tools/run_train_stage2.sh turns both on together.
+best_val_checkpoint: false

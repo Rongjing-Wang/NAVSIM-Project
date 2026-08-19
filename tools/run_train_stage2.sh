@@ -36,10 +36,36 @@ PRETRAIN="${PRETRAIN-}"
 # Because the scheduler state is restored, these must match the first launch or
 # the LR curve silently jumps:
 #   - GPUS_PER_NODE      (sets global batch, hence base_lr and T_max)
+#   - BATCH_SIZE         (same -- global batch is batch_size x num_gpus)
 #   - dataset_size, num_epochs in the agent config (sets the cosine period)
 # It also finishes the original 40 epochs rather than starting 40 more.
 #
-RESUME_DIR="${RESUME_DIR-/data/navsim/VAR/exp/var/train_stage2/08.11_18.15}"
+# Left empty on purpose: 08.11_18.15 is the batch-48 / LR-1.73e-4 run, and resuming it under the
+# batch-64 defaults below is exactly the silent LR jump this list warns about.
+RESUME_DIR="${RESUME_DIR-}"
+
+# ---- edit me: batch / validation ------------------------------------------------------
+# BATCH_SIZE   per-GPU batch. LR is sqrt-scaled off global batch = BATCH_SIZE x GPUS_PER_NODE
+#              against `lr_args.base_batch_size` (64), in chainflow_vla_agent.py:566 -- so 8 on
+#              8 GPUs is global 64 and lands exactly on base_lr 2e-4, while the previous 6 gave
+#              48 and a silently reduced 1.732e-4. The released 94.05/94.85 checkpoints were
+#              trained at global 64; `accumulate_grad_batches` does NOT enter that formula, so
+#              accumulation cannot substitute for a real batch here.
+#              8 is +33% activation memory over 6, which already needed an A800 80GB. If it OOMs,
+#              BATCH_SIZE=6 with `agent.lr_args.base_batch_size=48` buys the LR without the memory.
+# VAL_BATCHES  trainer.params.limit_val_batches. 0.0 disables validation, which is the repo default
+#              and the reason no best-val checkpoint has ever existed here. 1.0 is the full val
+#              split: 214 of navtrain's 1192 logs, ~18% of a train epoch.
+# BEST_VAL     keep a second checkpoint at the best `val/score_epoch` (the deployed PDM score, not a
+#              loss). Meaningless with VAL_BATCHES=0.0, and the pre-flight below refuses that pair.
+#              Worth having because adjacent epochs of one run differ by 0.3-0.5 on navtest and
+#              `last.ckpt` collects none of it -- the released Stage 1 ckpt is the author's epoch 21
+#              of 25, picked at val/score_epoch 0.9583.
+BATCH_SIZE="${BATCH_SIZE:-8}"
+VAL_BATCHES_EXPLICIT="${VAL_BATCHES+set}"
+VAL_BATCHES="${VAL_BATCHES:-1.0}"
+BEST_VAL="${BEST_VAL:-true}"
+# --------------------------------------------------------------------------------------
 
 # navtrain VLM cache: 1192 logs matching the navtrain split, leaves hold
 # last_hidden_state [2800, 1536]. The similarly named
@@ -52,7 +78,7 @@ cd "${REPO}"
 source tools/env.sh
 
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-train_stage2}"
-GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L | wc -l)}"
+GPUS_PER_NODE="$(resolve_gpu_count)"
 
 # output_dir is ${NAVSIM_EXP_ROOT}/var/<experiment_name>/<experiment_uid>,
 # and experiment_uid defaults to ${now:%m.%d_%H.%M} -- a fresh directory per
@@ -85,15 +111,25 @@ else
   echo "[mode] fresh run from epoch 0, AE+DiT from scratch${PRETRAIN:+, warm start from ${PRETRAIN}}"
 fi
 
-# base_lr 2e-4 was tuned for 8 GPUs x batch 6 = effective batch 48. Fewer GPUs
-# means fewer samples per optimizer step, which silently changes the recipe, so
-# accumulate gradients to get back to 48.
+# Fewer GPUs means fewer samples per optimizer step, which silently changes the recipe, so
+# accumulate gradients to get the sample count back. Note this restores the *sample count* only:
+# the LR formula reads batch_size x num_gpus and ignores accumulation, so on fewer GPUs the LR
+# still drops. Use the full 8 for a run whose number is meant to be comparable.
 ACCUM=$(( (8 + GPUS_PER_NODE - 1) / GPUS_PER_NODE ))
 if (( 8 % GPUS_PER_NODE != 0 )); then
-  echo "WARNING: ${GPUS_PER_NODE} GPUs does not divide 8; effective batch will be $((6 * GPUS_PER_NODE * ACCUM)) instead of 48." >&2
+  echo "WARNING: ${GPUS_PER_NODE} GPUs does not divide 8; effective batch will be $((BATCH_SIZE * GPUS_PER_NODE * ACCUM)) instead of $((BATCH_SIZE * 8))." >&2
+fi
+
+if [[ "${BEST_VAL}" == "true" ]] && [[ "${VAL_BATCHES}" == "0.0" || "${VAL_BATCHES}" == "0" ]]; then
+  echo "BEST_VAL=true with VAL_BATCHES=${VAL_BATCHES}: the val loop would never run, and the" >&2
+  echo "monitor would look for a val/score_epoch that nothing logs." >&2
+  exit 1
 fi
 
 overrides="trainer.params.accumulate_grad_batches=${ACCUM}"
+overrides="${overrides} dataloader.params.batch_size=${BATCH_SIZE}"
+overrides="${overrides} trainer.params.limit_val_batches=${VAL_BATCHES}"
+overrides="${overrides} agent.best_val_checkpoint=${BEST_VAL}"
 if [[ -n "${resume_uid}" ]]; then
   overrides="${overrides} experiment_uid=${resume_uid}"
 else
@@ -104,6 +140,13 @@ else
 fi
 if [[ -n "${MAX_STEPS:-}" ]]; then
   overrides="${overrides} trainer.params.limit_train_batches=${MAX_STEPS}"
+  # A smoke run's val loop is NOT shortened by MAX_STEPS: limit_val_batches is separate, so a
+  # 50-step smoke would still sit through all ~388 val batches. Cap it too, unless the caller
+  # named a value -- 5 batches is enough to prove the val loop and the best-val checkpoint fire.
+  if [[ -z "${VAL_BATCHES_EXPLICIT}" && "${BEST_VAL}" == "true" ]]; then
+    VAL_BATCHES=5
+    overrides="${overrides} trainer.params.limit_val_batches=${VAL_BATCHES}"
+  fi
   # max_epochs=1 would make a resume past epoch 1 exit before training anything,
   # so only shorten the schedule when starting from scratch.
   if [[ -z "${RESUME_CKPT}" ]]; then
@@ -123,6 +166,17 @@ fi
 if [[ -n "${RESUME_CKPT}" ]]; then
   PRETRAIN=""
 fi
+
+# The recipe in one line, because global batch and LR are derived rather than written anywhere.
+global_batch=$(( BATCH_SIZE * GPUS_PER_NODE ))
+lr=$(awk "BEGIN{printf \"%.4g\", 2e-4*sqrt(${global_batch}/64.0)}")
+echo "[stage2] global batch = ${BATCH_SIZE} x ${GPUS_PER_NODE} = ${global_batch} -> LR ${lr} (base 2e-4 @ 64, sqrt-scaled)"
+if (( global_batch != 64 )); then
+  echo "[stage2] NOTE global batch is not 64, so LR ${lr} is not the 2e-4 the released 94.05 ckpt used." >&2
+  echo "[stage2]      accumulate_grad_batches restores the sample count but never the LR. To hold 2e-4" >&2
+  echo "[stage2]      at this batch, add TRAIN_EXTRA_OVERRIDES=agent.lr_args.base_batch_size=${global_batch}." >&2
+fi
+echo "[stage2] validation    = limit_val_batches ${VAL_BATCHES}, best_val_checkpoint ${BEST_VAL}"
 
 PYTHON_BIN="${PYTHON}" \
 AGENT=chainflow_vla_stage2 \

@@ -64,7 +64,7 @@ hydra_escape_value() {
 }
 
 PYTHON=/data/conda/envs/VAR/bin/python
-CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=00-step-step=1435.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.18_21.24/lightning_logs/version_0/checkpoints/epoch-epoch=03-step-step=8604.ckpt}"
 METRIC_CACHE="${METRIC_CACHE:-/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache}"
 # Precomputed InternVL hidden states, the same cache the v1 PDMS eval reads.
 VLM_CACHE="${VLM_CACHE:-/mnt/navsimtraincache/navtest_recogdrive_vlm2B_traj_cache_first_forward}"

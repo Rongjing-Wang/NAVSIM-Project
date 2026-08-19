@@ -517,6 +517,8 @@ class ChainFlowVLALoss(nn.Module):
             "grpo_best_lift": z,
             "grpo_active_frac": z,
             "grpo_advantage": z,
+            "grpo_advantage_max": z,
+            "grpo_hard_fail_frac": z,
             "grpo_logprob": z,
             "grpo_mode_stability": z,
             "grpo_deployed_score": z,
@@ -537,12 +539,17 @@ class ChainFlowVLALoss(nn.Module):
         each draw instead would optimize the *pool mean*, which is the objective the earlier pool-RWR
         run lost 0.0137 on (0.9348 vs 0.9485).
 
-        The advantage is a draw's reward minus its own group's mean, over its own group's std. What
-        makes that non-degenerate is not a positive best-of-K lift -- ``E[r_k] = E[r_0]`` for i.i.d.
-        draws, so the mean lift is ~0 by construction and was measured at -0.0003. It is the
-        *within-group std*, measured at 0.0062 over 300 navtrain scenes. ``grpo_reward_std`` is
-        therefore the diagnostic that decides whether this stage can learn at all: if it goes to
-        zero the sampler has collapsed and no learning rate will help.
+        The advantage is a draw's reward minus its own group's mean. What makes that non-degenerate is
+        not a positive best-of-K lift -- ``E[r_k] = E[r_0]`` for i.i.d. draws, so the mean lift is ~0
+        by construction and was measured at -0.0003. It is the *within-group std*, measured at 0.0062
+        over 300 navtrain scenes. ``grpo_reward_std`` is therefore the diagnostic that decides whether
+        this stage can learn at all: if it goes to zero the sampler has collapsed and no learning rate
+        will help.
+
+        What that difference is divided by is ``grpo.advantage_normalize``, and it is the single most
+        consequential knob here: dividing by the group's own std (textbook GRPO) rescales every group
+        to |advantage| ~ 1 and so throws away how much the scene was worth. See the comment at the
+        divisor below -- that erasure is the measured cause of the progress-for-safety trade.
 
         No importance ratio and no PPO clip. The chain is resampled from the current policy every
         step, so the ratio is identically 1 and the clip would be a no-op. The BC anchor bounds the
@@ -561,7 +568,10 @@ class ChainFlowVLALoss(nn.Module):
 
         grpo_cfg = getattr(config, "grpo", None) or {}
         progress_weight = float(grpo_setting(grpo_cfg, "reward_progress_weight", 5.0))
+        advantage_normalize = str(grpo_setting(grpo_cfg, "advantage_normalize", "group")).lower()
         advantage_eps = float(grpo_setting(grpo_cfg, "advantage_eps", 1e-4))
+        advantage_scale = float(grpo_setting(grpo_cfg, "advantage_scale", 5e-3))
+        advantage_clip = grpo_setting(grpo_cfg, "advantage_clip", None)
         drop_degenerate = bool(grpo_setting(grpo_cfg, "drop_degenerate_groups", True))
         gamma = float(grpo_setting(grpo_cfg, "gamma_denoising", 1.0))
         clamp_lo, clamp_hi = grpo_setting(grpo_cfg, "logprob_clamp", (-20.0, 5.0))
@@ -606,12 +616,50 @@ class ChainFlowVLALoss(nn.Module):
 
             reward_mean = reward.mean(dim=1, keepdim=True)
             reward_std = reward.std(dim=1, keepdim=True)
-            # A group whose K draws all score alike gets 0/eps = 0 here, so it contributes no
-            # gradient regardless of `drop_degenerate_groups`. The flag only decides whether it also
-            # shrinks the denominator -- averaging zeros in would make the update size depend on how
-            # many easy scenes the batch happened to draw, and 61.7% of navtrain scenes have no gap.
-            advantage = (reward - reward_mean) / (reward_std + advantage_eps)
+            # The baseline is always the group's own mean -- that is what makes this GRPO, and it is
+            # the only unbiased per-scene baseline available. What `advantage_normalize` decides is
+            # the *scale*.
+            #
+            # "group" divides by the group's own std, which is standard GRPO and is what every
+            # Stage 3 run so far used. It also erases how much the scene was worth: a group where one
+            # draw collides has std ~0.34 and a group whose draws differ only in progress has std
+            # ~0.006, and after each is divided by its own std both come out at |advantage| ~ 1. So
+            # "you crashed" and "you were 1% slower" enter the gradient with the same magnitude.
+            # Measured `grpo_reward_std` of 0.0062 says the second kind is ~98% of active groups, so
+            # ~98% of the gradient mass says "go faster" -- and the resulting checkpoint traded
+            # EP +2.43 for TTC -1.33 / NC -0.27 / DAC -0.32 on navtest, netting only +0.23.
+            #
+            # "none" keeps the raw reward difference and divides by a fixed constant instead, so the
+            # cross-scene scale survives: a collision draw carries ~60x the weight of a progress
+            # wobble. The constant is not a free parameter -- it sets the effective step size, and
+            # `advantage_scale` is chosen so that a typical progress-only group still lands near
+            # |advantage| ~ 1, i.e. the learning rate keeps its old meaning on the 98% and only the
+            # rare expensive group gets louder. `grpo_advantage` is the diagnostic for that: if it
+            # drifts far from its "group"-mode value, the constant is wrong for this reward scale.
+            #
+            # No "batch" option on purpose: a batch-level std would make one scene's advantage depend
+            # on which other scenes it was sampled with, and under DDP on which rank it landed.
+            centered = reward - reward_mean
+            if advantage_normalize == "group":
+                advantage = centered / (reward_std + advantage_eps)
+            elif advantage_normalize == "none":
+                advantage = centered / advantage_scale
+            else:
+                raise ValueError(
+                    f"grpo.advantage_normalize must be 'group' or 'none', got "
+                    f"{advantage_normalize!r}."
+                )
+            if advantage_clip is not None:
+                # Unlike `logprob_clamp` this does NOT kill a gradient: the advantage is a constant
+                # coefficient computed under no_grad, so clamping it caps the step a single group can
+                # take without detaching anything. It only binds in "none" mode, where a hard-failure
+                # group can otherwise reach |advantage| ~ 60 and dominate its whole minibatch.
+                advantage = advantage.clamp(-float(advantage_clip), float(advantage_clip))
             active = (reward_std.squeeze(1) > 1e-6).to(per_dim.dtype)
+            # A group whose K draws all score alike is already centred to exactly 0 above, so it
+            # contributes no gradient in either mode. The flag only decides whether it also shrinks
+            # the denominator -- averaging zeros in would make the update size depend on how many easy
+            # scenes the batch happened to draw, and 61.7% of navtrain scenes have no gap.
             if drop_degenerate:
                 advantage = advantage * active[:, None]
                 group_denominator = active.sum().clamp_min(1.0)
@@ -649,6 +697,15 @@ class ChainFlowVLALoss(nn.Module):
             "grpo_best_lift": (reward.amax(dim=1) - reward[:, 0]).mean(),
             "grpo_active_frac": active.mean(),
             "grpo_advantage": advantage.abs().mean(),
+            # The tail the mean hides. In "group" mode this is pinned near sqrt(K-1) by construction;
+            # in "none" mode it is how loud the loudest group in the batch got, i.e. whether
+            # `advantage_clip` is binding.
+            "grpo_advantage_max": advantage.abs().amax(),
+            # Fraction of draws that collide or leave the drivable area. The failure mode of this
+            # whole stage is buying progress with safety, and until now that was only visible by
+            # diffing navtest CSVs after the fact. noc/dac are multiplicative, so this is exactly the
+            # rate of draws whose reward is identically 0.
+            "grpo_hard_fail_frac": (scores[..., 0] * scores[..., 1] <= 0.0).to(per_dim.dtype).mean(),
             "grpo_logprob": per_dim.detach().mean(),
             "grpo_mode_stability": mode_stability,
             # The real deployed metric of draw 0, comparable to `score` -- unlike the reweighted

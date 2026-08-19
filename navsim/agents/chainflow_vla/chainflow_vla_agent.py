@@ -186,6 +186,7 @@ class ChainFlowVLAAgent(AbstractAgent):
             batch_size: int = 64,
             num_gpus: int = 1,
             enable_ray: Optional[bool] = None,
+            best_val_checkpoint: bool = False,
     ):
         super().__init__()
         self._config = config
@@ -197,6 +198,7 @@ class ChainFlowVLAAgent(AbstractAgent):
         self.scheduler_args = scheduler_args
         self.batch_size = batch_size
         self.num_gpus = num_gpus
+        self.best_val_checkpoint = best_val_checkpoint
         self._chainflow_vla_model = ChainFlowVLAModel(config)
         self.bce_logit_loss = nn.BCEWithLogitsLoss()
 
@@ -608,13 +610,38 @@ class ChainFlowVLAAgent(AbstractAgent):
             save_last=True,
             filename='epoch-{epoch:02d}-step-{step}'
         )
+        callbacks = [checkpoint_cb_every_epoch]
 
-        lr_monitor = LearningRateMonitor(logging_interval="step", 
+        # Opt-in, because the metric only exists when the val loop actually runs and
+        # `trainer.params.limit_val_batches` is 0.0 by default -- an unconditional monitor would
+        # make every validation-off run die looking for a metric that was never logged.
+        #
+        # `val/score` is the true PDM score of the deployed trajectory (see `validation_step`), not a
+        # loss, so this selects on the deployed metric. It is worth having because a single run's
+        # navtest score swings 0.3-0.5 between adjacent epochs, and `last.ckpt` collects none of
+        # that: the released 94.05 Stage 1 ckpt is the author's epoch 21 of 25 at
+        # val/score_epoch 0.9583, not their last.
+        if self.best_val_checkpoint:
+            callbacks.append(
+                ModelCheckpoint(
+                    monitor="val/score_epoch",  # `val/score` is logged on_step and on_epoch
+                    mode="max",
+                    save_top_k=1,
+                    # No `{val/score_epoch}` in the template: Lightning substitutes metric names
+                    # literally, and the slash would be read as a directory separator.
+                    filename="best-epoch-{epoch:02d}-step-{step}",
+                    # `save_last` stays on the every-epoch callback alone; two writers of last.ckpt
+                    # race for the same path.
+                    save_last=False,
+                )
+            )
+
+        lr_monitor = LearningRateMonitor(logging_interval="step",
                                             log_momentum=False,
                                             log_weight_decay=False)
-        
+
         if self.progress_bar:
-            return [checkpoint_cb_every_epoch, lr_monitor]
+            return callbacks + [lr_monitor]
         else:
             progress_bar = LitProgressBar(log_every_n_steps=self.console_log_every_n_steps)
-            return [checkpoint_cb_every_epoch, progress_bar, lr_monitor]
+            return callbacks + [progress_bar, lr_monitor]

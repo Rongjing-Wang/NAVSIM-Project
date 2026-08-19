@@ -280,12 +280,94 @@ def test_loss_bundle(decoder, output):
           f"(traj_output_proj only -- adaLN-Zero gates the rest)")
 
 
+def test_advantage_scale(output):
+    """`advantage_normalize=none` must keep the cross-scene reward scale that `group` erases.
+
+    This is the whole mechanism of the 08.18 change, and it is invisible in a training run: both
+    modes log a plausible `grpo_advantage` and a falling loss. So construct the two group kinds the
+    real data contains -- one where a draw collides, one where the draws differ only in progress --
+    and assert that `group` flattens them onto the same magnitude while `none` does not.
+    """
+    from navsim.agents.chainflow_vla.losses.loss import ChainFlowVLALoss
+
+    loss_module = ChainFlowVLALoss(grpo_weight=1.0)
+    zero = torch.zeros(())
+
+    # Group 0: three safe draws plus one collision (noc=0 zeroes the whole reward). Group 1: all safe,
+    # differing only in progress by 0.01. Those are the ~2% and ~98% of active navtrain groups.
+    scores = torch.zeros(BATCH, GROUP, 7)
+    scores[..., :2] = 1.0
+    scores[..., 3:5] = 1.0
+    scores[0, :, 2] = 0.5
+    scores[0, -1, 0] = 0.0
+    scores[1, :, 2] = torch.linspace(0.495, 0.505, GROUP)
+    scores[..., -1] = scores[..., 0] * scores[..., 1] * scores[..., 2]
+
+    def _per_group_advantage(**grpo_overrides):
+        config = _Config()
+        config.grpo = {**_Config.grpo, **grpo_overrides}
+        bundle = loss_module._grpo_loss_bundle(
+            output, {"grpo_target_scores": scores}, config, zero
+        )
+        # `grpo_advantage` is the batch mean; recover the per-group means from the gradient, which is
+        # what the optimizer actually sees.
+        grad = torch.autograd.grad(
+            bundle["grpo_loss"], output["grpo_logprobs"], retain_graph=True
+        )[0]
+        # The gradient is advantage * discount / const, so the discount cancels in a ratio taken at
+        # the same step. Use the last step, where the discount is exactly 1.
+        return grad[0, -1].abs().mean(), grad[1, -1].abs().mean(), bundle
+
+    unsafe_g, progress_g, bundle_group = _per_group_advantage(advantage_normalize="group")
+    ratio_group = float(unsafe_g / progress_g)
+    unsafe_n, progress_n, bundle_none = _per_group_advantage(
+        advantage_normalize="none", advantage_scale=5.0e-3, advantage_clip=None
+    )
+    ratio_none = float(unsafe_n / progress_n)
+
+    assert abs(ratio_group - 1.0) < 0.1, (
+        f"group mode should flatten both kinds onto one magnitude, got {ratio_group:.3f}"
+    )
+    assert ratio_none > 50.0, (
+        f"none mode must preserve the ~100x reward-scale gap, got {ratio_none:.1f}"
+    )
+    # Both groups have spread, so neither is degenerate, and one draw in eight hard-fails.
+    assert float(bundle_none["grpo_active_frac"]) == 1.0
+    assert abs(float(bundle_none["grpo_hard_fail_frac"]) - 1.0 / (BATCH * GROUP)) < 1e-6, \
+        bundle_none["grpo_hard_fail_frac"]
+
+    # The clip must bound the collision group without touching the progress group.
+    _, progress_c, bundle_clip = _per_group_advantage(
+        advantage_normalize="none", advantage_scale=5.0e-3, advantage_clip=10.0
+    )
+    assert abs(float(bundle_clip["grpo_advantage_max"]) - 10.0) < 1e-6, \
+        bundle_clip["grpo_advantage_max"]
+    assert abs(float(progress_c / progress_n) - 1.0) < 1e-6, "the clip reached the progress group"
+    assert float(bundle_clip["grpo_advantage_max"]) < float(bundle_none["grpo_advantage_max"])
+
+    try:
+        _per_group_advantage(advantage_normalize="batch")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown advantage_normalize was accepted")
+
+    print(f"  [5c] advantage scale: unsafe/progress group gradient ratio {ratio_group:.2f} at "
+          f"normalize=group vs {ratio_none:.0f} at none; |adv| mean "
+          f"{float(bundle_group['grpo_advantage']):.2f} -> "
+          f"{float(bundle_none['grpo_advantage']):.2f}, max "
+          f"{float(bundle_none['grpo_advantage_max']):.1f}, clipped to "
+          f"{float(bundle_clip['grpo_advantage_max']):.1f}, hard_fail_frac "
+          f"{float(bundle_none['grpo_hard_fail_frac']):.3f}")
+
+
 def main() -> int:
     decoder, proposals, vlm, ego_status_last, tokens = _build()
     print("Stage 3 GRPO forward checks (float32, CPU):")
     rollout = test_rollout_shapes(decoder, proposals, vlm, ego_status_last, tokens)
     output = test_selection_gathers(decoder, proposals, vlm, ego_status_last, tokens, rollout)
     test_loss_bundle(decoder, output)
+    test_advantage_scale(output)
     test_bc_logprobs(decoder, proposals, vlm, ego_status_last, tokens)
     # Last: it perturbs every weight, so nothing after it can assert on the forward.
     test_reference_is_unregistered(decoder, proposals, vlm, ego_status_last, tokens)

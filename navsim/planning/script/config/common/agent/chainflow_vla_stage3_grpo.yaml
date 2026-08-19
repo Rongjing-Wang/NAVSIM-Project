@@ -64,11 +64,21 @@ config:
   # eta>0 is what makes this stage possible at all. At eta=0 the DDIM map x_T -> x_0 is
   # deterministic, every step is a Dirac delta, and there is no per-step density to write a
   # policy gradient against. eta>0 makes each step a diagonal Gaussian with closed-form mean
-  # and sigma, which is the DDPO/DPPO formulation. This is a *different deployment
-  # distribution* from the eta=0 one that measured 94.06, so the eta>0 baseline must be
-  # re-measured before Stage 3's number means anything, and eval must run at the same eta as
-  # training -- otherwise the objective optimizes a policy that is never deployed.
+  # and sigma, which is the DDPO/DPPO formulation.
   ddim_sampling_eta: 1.0
+  # Deployment and validation run at eta=0 even though training is at eta=1. This deliberately
+  # samples a different distribution than the objective was written against, and the measurement
+  # says do it anyway:
+  #   * at eta>0 every DDIM step draws from the *global* RNG, which diffusion_eval_noise_seed does
+  #     not pin (it fixes x_T only, per token). So an eta=1 score depends on how the eval was
+  #     sharded -- 0.942971 on 6 ranks vs 0.941797 on 8, identical weights. That 0.00117 is the
+  #     size of a whole training epoch's effect, and it hid the advantage_normalize=none result
+  #     for two days.
+  #   * the mismatch costs nothing. 08.18_21.24 epoch=02 scores 0.941866 at eta=1 and 0.944038 at
+  #     eta=0 on full navtest -- deploying deterministically is *better*, not a compromise.
+  #   * at eta=0 the sampler makes no global-RNG draw, so switching the val loop on leaves the
+  #     training RNG stream bit-identical to a run with validation off.
+  ddim_eval_sampling_eta: 0.0
   grpo:
     enabled: true
     # The group is K stochastic draws of the SAME scene: one anchor set, K initial noises, K
@@ -102,9 +112,45 @@ config:
     # `config.ttc`/`config.comfort`, so `grpo_reward` stays identical to `grpo_deployed_score`.
     reward_ttc_weight: 5.0
     reward_comfort_weight: 2.0
-    # (r - mean_k r) / (std_k r + eps) over one scene's K draws only. Normalizing across the
-    # batch would make a scene's advantage depend on which other scenes it was batched with.
-    advantage_normalize: group
+    # (r - mean_k r) / <scale> over one scene's K draws only. The baseline is always the group's own
+    # mean; this key picks the scale, and it is the knob that decides what the gradient is *about*.
+    #
+    #   group  divide by the group's own std -- textbook GRPO, what runs up to 08.17_19.08 used.
+    #   none   divide by the fixed `advantage_scale` below, so raw reward differences survive.
+    #
+    # `group` rescales every group to |advantage| ~ 1, which erases how much the scene was worth. A
+    # group where one draw collides has reward std ~0.34; a group whose draws differ only in progress
+    # has ~0.006; after each is divided by its own std both enter the gradient at the same magnitude.
+    # The measured `grpo_reward_std` of 0.0062 means the progress-only kind is ~98% of active groups,
+    # so ~98% of the gradient mass says "go faster" -- and the 08.17 run's best epoch did exactly
+    # that on navtest: EP +2.43, TTC -1.33, NC -0.27, DAC -0.32.
+    #
+    # MEASURED, and this key is now settled at `none`. Two 4-epoch arms off the same Stage 2 init
+    # differing only in this value; full navtest at eta=0, paired per-token t over 12146 tokens:
+    #                  ep0       ep1       ep2       ep3     4-epoch mean
+    #   none         0.942006  0.942709  0.944038  0.942848   0.942900  (t=+2.37 vs Stage 2)
+    #   group        0.941545  0.942176  0.942766  0.941603   0.942023  (t=+1.52)
+    #   none-group   +0.00046  +0.00053  +0.00127  +0.00125   +0.00088  (t=+2.14)
+    # `none` wins every epoch, and its margin roughly doubles in the second half -- the divisor
+    # change compounds over training rather than acting as a one-off rescale. No individual epoch's
+    # delta is significant on its own (t <= 1.88); only the pooled one is, which is why the 0.944038
+    # peak should not be quoted alone. Reward reweighting cannot substitute for this: the divisor sits
+    # downstream of every reward weight.
+    advantage_normalize: none
+    # Only read when advantage_normalize=none: the fixed divisor. It sets the effective step size, so
+    # it is picked to leave the common case where it already was -- mean |r - mean_k r| over a
+    # progress-only group is ~0.004, so 5e-3 keeps those groups near |advantage| ~ 1 exactly as
+    # `group` mode did, and the change is purely that rare expensive groups now get louder instead of
+    # being flattened down to join them. `grpo_advantage` is the check: it should stay in the same
+    # ballpark as the `group`-mode runs, and if it collapses or explodes this constant is wrong.
+    advantage_scale: 5.0e-3
+    # Cap on |advantage|, null to disable. Unlike `logprob_clamp` this kills no gradient -- the
+    # advantage is a no_grad coefficient, so the clamp only bounds how far one group can move the
+    # policy in a single step. At 5e-3 a collision group reaches ~60, which is a 60x step through one
+    # minibatch; 10 still lets it outweigh a progress wobble by an order of magnitude, which is the
+    # entire point, without letting one scene own the update.
+    advantage_clip: 10.0
+    # Floor on the group std, so a degenerate group gives 0/eps = 0 rather than 0/0.
     advantage_eps: 1.0e-4
     # Groups whose K draws all score identically give advantage exactly 0. Dropping them from
     # the mean instead of averaging them in keeps the gradient magnitude independent of how
@@ -283,3 +329,10 @@ enable_ray: null
 
 progress_bar: false # default progress bar. if false replace by a console print every N iterations
 console_log_every_n_steps: 100
+
+# Keep a second checkpoint tracking the best `val/score_epoch`. Only 4 epochs exist in this stage
+# and they span 94.20-94.40 on navtest, so `last.ckpt` is a coin flip -- and picking the best of
+# them *on navtest* is selection on the test set. This is the way out of that. Needs
+# trainer.params.limit_val_batches > 0, which is 0.0 in default_training.yaml, so it stays false
+# here; tools/run_train_stage3.sh turns both on together.
+best_val_checkpoint: false

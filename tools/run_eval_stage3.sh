@@ -9,8 +9,10 @@
 # Which checkpoint to score is the one thing that changes every run, so it is a plain assignment
 # right below the header -- edit it in place, or override it from the environment for a one-off.
 #
-# ETA defaults to 1.0, the distribution Stage 3 trained at. ETA=0 is the setting every pre-Stage-3
-# number was measured at.
+# ETA defaults to 0: the setting every pre-Stage-3 number was measured at, and the only one that
+# reproduces. At eta=0 the x_T -> x_0 map is deterministic and x_T is seeded per token, so the score
+# does not depend on how the eval was sharded. ETA=1.0 is the distribution Stage 3 trained at, and
+# is not reproducible across pods -- see the note below before quoting one.
 #
 # Reference numbers, full navtest (12146 tokens), for
 # /data/navsim/VAR/exp/var/train_stage2/08.11_18.15/lightning_logs/version_2/checkpoints/last.ckpt:
@@ -28,14 +30,29 @@
 # config-identical by construction -- any delta is attributable to the weights -- and it avoids the
 # stage3 config's `grpo.enabled && eta <= 0` guard firing on an ETA=0 run
 # (/data/navsim/VAR/navsim/agents/chainflow_vla/decoders/decoder_traj/dit.py:218).
+# Second reason not to switch it: the stage3 config now also pins `ddim_eval_sampling_eta: 0.0`, so
+# routing through it would make ETA a silent no-op rather than an error.
 #
-# eta>0 draws with torch.randn_like and is NOT pinned by diffusion_eval_noise_seed (that seed only
-# fixes the initial x_T), so an eta=1 score carries run-to-run variance. Read a delta under 0.001 as
-# noise, and re-run rather than trusting one number.
+# eta>0 draws every DDIM step with torch.randn_like off the *global* RNG
+# (navsim/agents/chainflow_vla/decoders/decoder_traj/dit.py:709), which diffusion_eval_noise_seed
+# does not pin -- that seed only fixes x_T, and it fixes it per token
+# (navsim/agents/chainflow_vla/utils/sampling.py:70). So an eta=1 score depends on how the tokens
+# were sharded across ranks, and tools/run_eval_stage2.sh takes that from `nvidia-smi -L | wc -l`,
+# i.e. from whatever pod it landed on. Measured on 08.17_19.08 epoch=02, identical weights:
+# 6 shards 0.942971, 8 shards 0.941797 -- a 0.00117 swing. Re-running at the SAME shard count does
+# not resample it, it reproduces bit-identically, so repeating an eta=1 eval cannot estimate its own
+# noise.
+#
+# Resolution limit, independent of eta: the paired standard error of a navtest mean difference is
+# ~0.0010 (12146 tokens, per-token score std 0.155, and two checkpoints disagree on ~46% of tokens).
+# A delta under ~0.002 is not readable off this benchmark.
 set -euo pipefail
 
 # ---- edit me -------------------------------------------------------------------------
-CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=02-step-step=4305.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=00-step-step=1435.ckpt}"
+# CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=01-step-step=2870.ckpt}"
+# CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=02-step-step=4305.ckpt}"
+# CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=03-step-step=5740.ckpt}"
 # --------------------------------------------------------------------------------------
 
 if [[ ! -s "${CHECKPOINT}" ]]; then
@@ -43,7 +60,7 @@ if [[ ! -s "${CHECKPOINT}" ]]; then
   exit 1
 fi
 
-ETA="${ETA:-1.0}"
+ETA="${ETA:-0}"
 eta_tag="eta${ETA//./_}"
 
 # `+` prefix is required: /data/navsim/VAR/navsim/planning/script/config/common/agent/chainflow_vla_stage2.yaml

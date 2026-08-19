@@ -196,6 +196,16 @@ class DiffusionTrajectoryDecoder(nn.Module):
         # behaviour is bit-identical; Stage 3 raises it.
         self._shape_logged = False
         self._sampling_eta = float(getattr(config, "ddim_sampling_eta", 0.0))
+        # The eta the *deployment* sampler runs at, which need not be the training one. Stage 3 must
+        # train at eta>0 to have a density, but at eta>0 every DDIM step draws from the global RNG,
+        # so a score depends on how the run was sharded -- measured 0.00117 between 6 and 8 eval
+        # ranks on identical weights, i.e. the size of a whole training epoch's effect. Stage 3
+        # therefore deploys and validates at 0.0, where the only random node is the per-token seeded
+        # x_T. That also leaves the training RNG stream untouched by the val loop, so turning
+        # validation on does not change the trajectory of the run.
+        # Unset falls back to the training eta, which is what every pre-Stage-3 config relies on.
+        eval_eta = getattr(config, "ddim_eval_sampling_eta", None)
+        self._eval_sampling_eta = self._sampling_eta if eval_eta is None else float(eval_eta)
         # Floor on the per-step sigma used *only* in the log-prob. The last DDIM step has variance
         # ~0, so its log N would dominate the sum with a number that says nothing about the policy.
         # Lives in the nested `grpo` block, which is where every other Stage 3 knob lives.
@@ -657,6 +667,10 @@ class DiffusionTrajectoryDecoder(nn.Module):
         At eta=0 this is bit-identical to the old loop: ``_ddim_step_stats`` reproduces
         ``DDIMScheduler.step`` exactly there (tools/test_grpo_sampler.py [1]), and the stochastic
         term is skipped. Every eta=0 number ever measured still reproduces.
+
+        ``_eval_sampling_eta`` rather than ``_sampling_eta``: the two coincide unless a config sets
+        ``ddim_eval_sampling_eta``, which Stage 3 does so that it can train at eta=1 and deploy at
+        the reproducible eta=0.
         """
         return {
             "proposals": self.sample_chain(
@@ -665,6 +679,7 @@ class DiffusionTrajectoryDecoder(nn.Module):
                 ego_status_feature,
                 scenario_tokens,
                 noise_group=noise_group,
+                eta=self._eval_sampling_eta,
             )["proposals"]
         }
 
