@@ -126,7 +126,7 @@ config:
     # that on navtest: EP +2.43, TTC -1.33, NC -0.27, DAC -0.32.
     #
     # MEASURED, and this key is now settled at `none`. Two 4-epoch arms off the same Stage 2 init
-    # differing only in this value; full navtest at eta=0, paired per-token t over 12146 tokens:
+    # differing in this value; full navtest at eta=0, paired per-token t over 12146 tokens:
     #                  ep0       ep1       ep2       ep3     4-epoch mean
     #   none         0.942006  0.942709  0.944038  0.942848   0.942900  (t=+2.37 vs Stage 2)
     #   group        0.941545  0.942176  0.942766  0.941603   0.942023  (t=+1.52)
@@ -136,6 +136,9 @@ config:
     # delta is significant on its own (t <= 1.88); only the pooled one is, which is why the 0.944038
     # peak should not be quoted alone. Reward reweighting cannot substitute for this: the divisor sits
     # downstream of every reward weight.
+    # Caveat: the two arms ran on 6 and 8 GPUs, and the pre-08.20 T_max bug made both peak LR and the
+    # cosine shape depend on GPU count, so +0.00088 carries an LR confound. The mechanism above is
+    # independent of LR and `none` wins at all four epochs, which is why the verdict stands anyway.
     advantage_normalize: none
     # Only read when advantage_normalize=none: the fixed divisor. It sets the effective step size, so
     # it is picked to leave the common case where it already was -- mean |r - mean_k r| over a
@@ -318,7 +321,6 @@ lr_args:
   base_batch_size: 64
 scheduler_args:
   num_epochs: 4  # single source of truth for Lightning max_epochs + LR scheduler
-  dataset_size: 85000 # for navsim
 
 ####################
 # Runtime / training

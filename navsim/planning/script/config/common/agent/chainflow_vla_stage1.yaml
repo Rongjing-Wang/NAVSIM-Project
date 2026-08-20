@@ -164,7 +164,6 @@ lr_args:
   base_batch_size: 64
 scheduler_args:
   num_epochs: 25  # single source of truth for Lightning max_epochs + LR scheduler
-  dataset_size: 85000 # for navsim
 
 ####################
 # Runtime / training

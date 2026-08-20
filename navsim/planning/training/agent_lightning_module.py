@@ -119,6 +119,7 @@ class AgentLightningModule(pl.LightningModule):
 
     def configure_optimizers(self):
         """Inherited, see superclass."""
+        self.agent.total_optimizer_steps = self.trainer.estimated_stepping_batches
         return self.agent.get_optimizers()
     
     def predict_step(self, batch: Tuple[Dict[str, Tensor], Dict[str, Tensor]], batch_idx: int):

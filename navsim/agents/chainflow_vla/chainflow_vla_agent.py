@@ -4,7 +4,7 @@
 # Modified from NAVSIM (https://github.com/autonomousvision/navsim)
 # ------------------------------------------------------------------------
 
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import logging
 import math
@@ -165,11 +165,6 @@ class LitProgressBar(ProgressBar):
         for k,v in other_metrics.items():
             print(f"{k},{v:.6g}")
         print(f"###########\n")
-
-def _get_scheduler_arg(scheduler_args: Any, key: str) -> Any:
-    if hasattr(scheduler_args, key):
-        return getattr(scheduler_args, key)
-    return scheduler_args[key]
 
 
 class ChainFlowVLAAgent(AbstractAgent):
@@ -572,9 +567,14 @@ class ChainFlowVLAAgent(AbstractAgent):
 
         if self.scheduler_args is not None:
 
-            dataset_size = _get_scheduler_arg(self.scheduler_args, "dataset_size")
-            num_epochs = _get_scheduler_arg(self.scheduler_args, "num_epochs")
-            T_max = int(math.ceil(dataset_size / global_batchsize) * num_epochs)
+            # Lightning's own optimizer-step count. The old ceil(dataset_size / global_batchsize) *
+            # num_epochs could see neither accumulate_grad_batches, the real split size, nor
+            # limit_train_batches, and the scheduler steps per optimizer step: the 08.17 Stage 3 arm
+            # got T_max 9448 against 5740 real steps (cosine 56% done, ended at 41% of peak) and the
+            # 08.18 arm got 7084 against 8604, where CosineAnnealingLR's recursive form -- periodic
+            # with period 2*T_max, eta_min is a zero crossing and not a floor -- took the LR to 0 at
+            # epoch 3.29 and then back up to 13% of peak.
+            T_max = self.total_optimizer_steps
 
             # classic cosine
             # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(

@@ -49,7 +49,7 @@
 set -euo pipefail
 
 # ---- edit me -------------------------------------------------------------------------
-CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=00-step-step=1435.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.20_14.14/lightning_logs/version_0/checkpoints/epoch-epoch=00-step-step=2151.ckpt}"
 # CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=01-step-step=2870.ckpt}"
 # CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=02-step-step=4305.ckpt}"
 # CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=03-step-step=5740.ckpt}"

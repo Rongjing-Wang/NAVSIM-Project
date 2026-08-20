@@ -26,8 +26,10 @@
 # Target: the 0.046 oracle gap. On navtest the 64-proposal group means 0.8243, the scorer
 # picks 0.9485, the oracle pick is 0.9947.
 #
-# Result of the first two arms, both 4 epochs off the same Stage 2 init and differing only in
-# advantage_normalize. Full navtest at eta=0; all 8 measurements beat Stage 2's 0.940660:
+# Result of the first two arms, both 4 epochs off the same Stage 2 init, differing in
+# advantage_normalize -- but they ran on 6 vs 8 GPUs, which under the pre-08.20 LR bug also moved
+# peak LR by 15% and reshaped the schedule, so this is not a clean single-variable delta.
+# Full navtest at eta=0; all 8 measurements beat Stage 2's 0.940660:
 #   epoch           ep0       ep1       ep2       ep3     4-epoch mean
 #   none          0.942006  0.942709  0.944038  0.942848   0.942900  (t=+2.37 vs Stage 2)
 #   group         0.941545  0.942176  0.942766  0.941603   0.942023  (t=+1.52)
@@ -46,7 +48,7 @@ PYTHON=/data/conda/envs/VAR/bin/python
 # first training step, before any optimizer step -- as the frozen teacher the anchor leashes
 # to. That is why a mid-run Lightning resume is refused below: on resume the deepcopy would
 # snapshot the partly-trained policy and the leash would follow the thing it is restraining.
-STAGE2_CKPT="${STAGE2_CKPT:-/data/navsim/VAR/exp/var/train_stage2/08.11_18.15/lightning_logs/version_2/checkpoints/last.ckpt}"
+STAGE2_CKPT="${STAGE2_CKPT:-/data/navsim/VAR/exp/var/train_stage2/08.18_20.23/lightning_logs/version_0/checkpoints/last.ckpt}"
 
 # ---- edit me: reward weights ----------------------------------------------------------
 # Reward of one draw = noc * dac * (EP*w_ep + TTC*w_ttc + C*w_c) / (w_ep + w_ttc + w_c).
@@ -108,6 +110,15 @@ FINAL_SCORE_WEIGHT="${FINAL_SCORE_WEIGHT:-1.0}"
 ADVANTAGE_NORMALIZE="${ADVANTAGE_NORMALIZE:-none}"
 ADVANTAGE_SCALE="${ADVANTAGE_SCALE:-5.0e-3}"
 ADVANTAGE_CLIP="${ADVANTAGE_CLIP:-10.0}"
+
+# ---- edit me: run length ----------------------------------------------------------------
+# EPOCHS  agent.scheduler_args.num_epochs, and that is the only place to set it: default_training.yaml
+#         derives trainer.params.max_epochs from it, and T_max comes from
+#         trainer.estimated_stepping_batches, so the cosine always spans the whole run.
+#         4 is the measured length -- both arms above peak at ep2 and give back ~0.0012 by ep3.
+#         Raising it does not just add epochs, it stretches the cosine, so ep0-3 of an 8-epoch run
+#         are not the ep0-3 in that table.
+EPOCHS="${EPOCHS:-4}"
 
 # ---- edit me: validation ----------------------------------------------------------------
 # VAL_BATCHES  trainer.params.limit_val_batches. 0.0 disables validation (the repo default).
@@ -220,6 +231,7 @@ overrides="${overrides} agent.loss.grpo_weight=${GRPO_WEIGHT}"
 overrides="${overrides} agent.loss.final_score_weight=${FINAL_SCORE_WEIGHT}"
 overrides="${overrides} trainer.params.limit_val_batches=${VAL_BATCHES}"
 overrides="${overrides} agent.best_val_checkpoint=${BEST_VAL}"
+overrides="${overrides} agent.scheduler_args.num_epochs=${EPOCHS}"
 
 if [[ -n "${MAX_STEPS:-}" ]]; then
   overrides="${overrides} trainer.params.limit_train_batches=${MAX_STEPS} trainer.params.max_epochs=1"
@@ -244,6 +256,7 @@ else
   echo "[stage3] adv    = (r - mean_k r)/std_k r -- cross-scene scale ERASED (pre-08.18 behaviour)"
 fi
 echo "[stage3] val    = limit_val_batches ${VAL_BATCHES}, best_val_checkpoint ${BEST_VAL}, eta 0.0"
+echo "[stage3] length = ${EPOCHS} epochs${MAX_STEPS:+ (overridden to 1 by MAX_STEPS=${MAX_STEPS})}"
 
 PYTHON_BIN="${PYTHON}" \
 AGENT=chainflow_vla_stage3_grpo \

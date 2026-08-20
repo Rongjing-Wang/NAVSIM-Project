@@ -17,7 +17,7 @@ set -euo pipefail
 
 PYTHON=/data/conda/envs/VAR/bin/python
 # Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
-CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage3_grpo/08.17_19.08/lightning_logs/version_0/checkpoints/epoch-epoch=01-step-step=2870.ckpt}"
+CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage2/08.18_20.23/lightning_logs/version_0/checkpoints/epoch-epoch=33-step-step=54842.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 
 # Precomputed InternVL hidden states. Verified to hold last_hidden_state
