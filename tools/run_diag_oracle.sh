@@ -4,8 +4,14 @@
 #
 # Besides the oracle_* / selector_* CSV columns it writes
 #   <output>/navsim1_pdm_scores/<experiment_name>/<ts>_proposal_scores.pkl
-#     {token: {true_scores [64], proposal_logits [64], true_subscores [64, 6]}}
+#     {token: {true_scores [64], proposal_logits [64], true_subscores [64, 6],
+#              pred_subprobs [64, 6]}}
 # so any further analysis of the selector runs offline instead of re-simulating.
+#
+# `pred_subprobs` is the six PDM heads' sigmoid per proposal, in the same column order as
+# `true_subscores`. Feed the pkl to tools/analyze_scorer_calibration.py to ask whether the scorer
+# already knows where the obstacles are -- the measurement that prices turning on `agent_pred` /
+# `area_pred` before paying for a Stage 2 retrain.
 #
 # Scoring cost per scene is ~30x a normal eval.
 #
@@ -17,8 +23,11 @@ set -euo pipefail
 
 REPO=/data/navsim/VAR
 PYTHON=/data/conda/envs/VAR/bin/python
-# Baseline artifact from ChainFlow-VLA; VAR has no checkpoints of its own yet.
-CHECKPOINT="${CHECKPOINT:-/data/navsim/ChainFlow-VLA/weights/stage_2/stage2_navtrainval_9485.ckpt}"
+# VAR's own Stage 2, and the checkpoint Stage 3 initialises from (0.940660 on navtest at eta=0) --
+# so a calibration verdict measured here is about the model a Stage 2 retrain would replace.
+# The earlier oracle numbers quoted elsewhere (+0.0388 oracle-vs-deployed on ego_progress) were
+# measured on ChainFlow-VLA's stage2_navtrainval_9485.ckpt instead; pass CHECKPOINT= to reproduce.
+CHECKPOINT="${CHECKPOINT:-/data/navsim/VAR/exp/var/train_stage2/08.11_18.15/lightning_logs/version_2/checkpoints/last.ckpt}"
 METRIC_CACHE=/mnt/tf-mdriver-jfs/dataset/navsim/mdriver_release/metric_cache
 VLM_CACHE=/mnt/navsimtraincache/navtest_recogdrive_vlm2B_traj_cache_first_forward
 

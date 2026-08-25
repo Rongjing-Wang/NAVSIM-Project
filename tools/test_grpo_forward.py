@@ -218,7 +218,7 @@ def test_selection_gathers(decoder, proposals, vlm, ego_status_last, tokens, rol
 
 def test_loss_bundle(decoder, output):
     """Advantage is group-centred, degenerate groups are inert, and the gradient sign is right."""
-    from navsim.agents.chainflow_vla.losses.loss import ChainFlowVLALoss
+    from navsim.agents.chainflow_vla.losses.loss import PER_SAMPLE_LOSS_KEYS, ChainFlowVLALoss
 
     loss_module = ChainFlowVLALoss(grpo_weight=1.0)
     zero = torch.zeros(())
@@ -259,7 +259,16 @@ def test_loss_bundle(decoder, output):
     off = ChainFlowVLALoss(grpo_weight=0.0)._grpo_loss_bundle(
         output, {"grpo_target_scores": scores}, _Config(), zero
     )
-    assert all(float(v) == 0.0 for v in off.values())
+    assert all(float(v) == 0.0 for k, v in off.items() if k not in PER_SAMPLE_LOSS_KEYS)
+    assert off["grpo_reward_std_sample"].numel() == 0
+
+    # The gate's mask: one std per scene, and it must agree with the scalar `active_frac` that the
+    # loss already reports -- otherwise the yaml would select a different set than the one that got
+    # gradient.
+    per_sample = bundle["grpo_reward_std_sample"]
+    assert per_sample.shape == (scores.shape[0],), per_sample.shape
+    gate_frac = float((per_sample > 1e-6).to(torch.float32).mean())
+    assert abs(gate_frac - float(bundle["grpo_active_frac"])) < 1e-6, gate_frac
     print(f"  [5] loss: active_frac {float(bundle['grpo_active_frac']):.2f}, reward "
           f"{float(bundle['grpo_reward']):.4f}, std {float(bundle['grpo_reward_std']):.4f}, "
           f"advantage {float(bundle['grpo_advantage']):.4f}, logprob/dim "

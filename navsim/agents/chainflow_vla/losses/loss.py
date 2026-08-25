@@ -28,6 +28,10 @@ from navsim.agents.chainflow_vla.utils.utils import grpo_setting
 # noc and dac multiply the PDM score and ttc carries weight 5, while ddc is weighted 0.0.
 _RL_SAFETY_CHANNELS = (0, 1, 3)
 
+# Keys whose value is one entry per sample instead of a batch scalar. `self.log(..., sync_dist=True)`
+# cannot reduce these, so every consumer of the loss dict must pop them first.
+PER_SAMPLE_LOSS_KEYS = ("grpo_reward_std_sample",)
+
 
 class ChainFlowVLALoss(nn.Module):
     """Orchestrates trajectory, PDM score, agent, and BEV terms."""
@@ -522,6 +526,9 @@ class ChainFlowVLALoss(nn.Module):
             "grpo_logprob": z,
             "grpo_mode_stability": z,
             "grpo_deployed_score": z,
+            # Empty rather than zeros: with GRPO off no scene carries gradient, so there is nothing
+            # to record. Consumers join on length and skip mismatches.
+            "grpo_reward_std_sample": z.new_zeros((0,)),
         }
 
     def _grpo_loss_bundle(
@@ -711,6 +718,9 @@ class ChainFlowVLALoss(nn.Module):
             # The real deployed metric of draw 0, comparable to `score` -- unlike the reweighted
             # reward above, which is not a PDM score.
             "grpo_deployed_score": scores[:, 0, -1].mean(),
+            # Per-sample, not a scalar: the only quantity that defines which scenes carry gradient.
+            # Consumers must pop it before logging. See `_PER_SAMPLE_LOSS_KEYS`.
+            "grpo_reward_std_sample": reward_std.squeeze(1).detach(),
         }
 
     def _rwr_scene_weight(

@@ -1,5 +1,7 @@
 from time import sleep
 
+import os
+
 import numpy as np
 import pytorch_lightning as pl
 import torch
@@ -8,10 +10,27 @@ from typing import Dict, Tuple, Any, List
 from navsim.common.dataclasses import Trajectory
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.common.dataclasses import Trajectory
+from navsim.agents.chainflow_vla.losses.loss import PER_SAMPLE_LOSS_KEYS
+
+# Directory to append per-scene GRPO reward-std rows to, one file per rank. Unset means no dumping.
+# Set it for one epoch to measure which scenes carry gradient, then build a scene_filter yaml with
+# tools/build_grpo_active_filter.py.
+GRPO_STD_DUMP_ENV = "VAR_GRPO_STD_DUMP"
+
+# Column order of the scorer's six heads, matching `_sub_scores` in run_pdm_score_multi_gpu.py so a
+# dumped probability lines up with the simulated truth it is compared against.
+SUBSCORE_HEAD_ORDER = (
+    "no_at_fault_collisions",
+    "drivable_area_compliance",
+    "ego_progress",
+    "time_to_collision_within_bound",
+    "comfort",
+    "driving_direction_compliance",
+)
 
 def _rowwise_isin(tensor_1: torch.Tensor, target_tensor: torch.Tensor) -> torch.Tensor:
     matches = (tensor_1[:, None] == target_tensor)
-    
+
     return torch.sum(matches, dim=1, dtype=torch.bool)
 
 
@@ -45,11 +64,49 @@ class AgentLightningModule(pl.LightningModule):
         loss_dict = self.agent.compute_loss(features, targets, prediction)
 
         if type(loss_dict) is dict:
+            per_sample = {key: loss_dict.pop(key) for key in PER_SAMPLE_LOSS_KEYS if key in loss_dict}
+            if logging_prefix == "train":
+                self._maybe_dump_grpo_std(features, per_sample.get("grpo_reward_std_sample"))
             for key,value in loss_dict.items():
                 self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=True, sync_dist=True)
             return loss_dict["loss"]
         else:
             return loss_dict
+
+    def _maybe_dump_grpo_std(self, features: Dict[str, Any], reward_std: Any) -> None:
+        """
+        Record one ``token,reward_std`` row per scene so a later pass can keep only the scenes whose
+        group was non-degenerate.
+
+        This has to happen here rather than in the loss because ``compute_loss`` is not given
+        ``features``, and the token only lives in ``features["scenario_token"]``. Dumping during a
+        real training epoch is also the only faithful instrument: the offline diagnostic samples at
+        ``ddim_sampling_eta=0`` while this stage trains at 1.0, and the eta is what sets the spread.
+        """
+        dump_dir = os.environ.get(GRPO_STD_DUMP_ENV, "")
+        if not dump_dir:
+            return
+
+        tokens = features.get("scenario_token")
+        # Loud rather than empty: the alternative is an epoch of training that silently writes
+        # nothing. `CacheOnlyDataset` does not set scenario_token, and GRPO off gives a 0-length std.
+        if reward_std is None or tokens is None or len(reward_std) != len(tokens):
+            if not getattr(self, "_grpo_std_dump_warned", False):
+                self._grpo_std_dump_warned = True
+                print(
+                    f"WARNING: {GRPO_STD_DUMP_ENV} is set but nothing can be dumped "
+                    f"(tokens={None if tokens is None else len(tokens)}, "
+                    f"reward_std={None if reward_std is None else len(reward_std)}). "
+                    "Needs the GRPO loss enabled and a Dataset that sets scenario_token.",
+                    flush=True,
+                )
+            return
+
+        os.makedirs(dump_dir, exist_ok=True)
+        values = reward_std.detach().float().cpu().tolist()
+        with open(os.path.join(dump_dir, f"rank{self.global_rank}.csv"), "a") as f:
+            for token, std in zip(tokens, values):
+                f.write(f"{token},{std:.8g}\n")
 
     def training_step(self, batch: Tuple[Dict[str, Tensor], Dict[str, Tensor]], batch_idx: int) -> Tensor:
         """
@@ -143,6 +200,13 @@ class AgentLightningModule(pl.LightningModule):
             if self.dump_proposals:
                 proposals = predictions["proposals"].cpu().numpy()
                 proposal_logits = predictions["pdm_score"].cpu().numpy()
+                # The six heads separately, not just the scalar they aggregate into. `pdm_score` can
+                # rank proposals correctly while any individual head is miscalibrated, so only these
+                # answer whether the scorer knows where the obstacles are.
+                proposal_subprobs = torch.stack(
+                    [predictions["pred_logit"][key].sigmoid() for key in SUBSCORE_HEAD_ORDER],
+                    dim=-1,
+                ).cpu().numpy()
             if self.dump_ar_proposals:
                 # proposal_list[-1] is the exact tensor TrajectoryDecoder detaches and hands to
                 # the diffusion decoder, so scoring it isolates what the diffusion delta buys.
@@ -171,6 +235,7 @@ class AgentLightningModule(pl.LightningModule):
             if self.dump_proposals:
                 result[token]['proposals'] = proposals[index]
                 result[token]['proposal_logits'] = proposal_logits[index]
+                result[token]['proposal_subprobs'] = proposal_subprobs[index]
             if self.dump_ar_proposals:
                 result[token]['ar_proposals'] = ar_proposals[index]
             if noise_group_proposals is not None:

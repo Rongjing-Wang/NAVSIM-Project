@@ -1,0 +1,289 @@
+# VAR Stage 4: reward-guided selector fine-tune on top of a frozen Stage 2 checkpoint.
+#
+# What moves: `score_decoder.rl_residual_head` and nothing else. Everything upstream -- VLA, AR
+# head, DiT, the six BCE score heads -- is frozen by `config.rl_residual_only`, and the whole model
+# is built in eval mode (chainflow_vla_model.py:66), so the 64 proposals seen in training are the
+# deterministic deployment proposals (eta 0, `diffusion_eval_noise_seed: 27`). The final layer of the
+# head is zero-initialised, so before the first optimizer step the selection is bit-identical to the
+# Stage 2 checkpoint -- which is the wiring check: a 0-step run must reproduce the init's navtest
+# score exactly.
+#
+# Why this and not more DiffGRPO. Stage 3 moves the DiT, and within a K=8 group of the same scene
+# noc/dac/ttc barely vary (measured reward std 0.0122 mean, 0.0343 max, against ~0.34 for a group
+# containing a collision), so the advantage is almost proportional to delta ego_progress and ~95% of
+# the gradient says "go faster". Two arms off the released Stage 2 confirmed it: ep0 scored 0.945308
+# against the init's 0.948468, t=-3.45, with EP up and every other sub-metric down.
+#
+# Why the selector instead. On 300 navtrain scenes the released Stage 2's own 64-proposal pool
+# already contains the gain, and the gain is one-sided:
+#   oracle - selected:  ego_progress +0.017279,  noc/dac/ttc/comfort exactly 0.000000
+#   oracle_gap 0.007199, score-level hit 0.7767, Spearman(logits, reward) 0.5357
+# 77.7% of tokens have gap 0 and contribute no gradient at all; 79% of the gap sits in the worst 10%
+# of scenes. So the free progress is reachable by re-ranking a fixed pool -- no trajectory has to be
+# made faster, and nothing has to be traded for it.
+_target_: navsim.agents.chainflow_vla.chainflow_vla_agent.ChainFlowVLAAgent
+
+config:
+
+  ####################
+  # Trajectory / proposal config
+  # Identical to chainflow_vla_stage2.yaml. It has to be: the init is a Stage 2 checkpoint and every
+  # tensor except the new head is loaded from it and then frozen.
+  proposal_num: 64 # number of proposals (trajectories)
+  num_poses: 8 # size of the trajectories
+  long_trajectory_additional_poses: 2
+  ref_num: 4 # number of refining steps
+  scorer_ref_num: 4
+  shared_refiner: false
+  num_scene_tokens: 16
+  one_token_per_traj: true
+  full_history_status: false
+
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    time_horizon: 4
+    interval_length: 0.5
+
+  ####################
+  # Stage1: Autoregressive decoder
+  ar_decoder_num_layers: 1
+  ar_bicycle_dt: 0.5
+  scorer_detach_proposals: true
+  pdm_score_detach_proposals: true
+
+  ####################
+  # Stage2: Diffusion decoder
+  # `train_diffusion_decoder_only` is not read in this stage: `rl_residual_only` short-circuits
+  # _configure_trainable_parameters (model.py:113) before it is consulted, and freezes everything
+  # except the residual head. `train_scorer` no longer decides what is frozen either, but it is NOT
+  # inert -- loss.py's `skip_score_branch` is gated on `not train_scorer`, and rl_weight is not one of
+  # the exceptions that keep the simulator alive. Set it false and `target_scores` disappears, the
+  # hinge returns its zeroed bundle, and the run trains nothing behind a clean flat loss curve.
+  use_diffusion_decoder: true
+  train_diffusion_decoder_only: false
+  train_scorer: true
+  diffusion_type: "ddim" # optional: flow_matching
+  diffusion_num_layers: 12
+  diffusion_num_heads: 8
+  diffusion_d_ffn: 1024
+  diffusion_delta_scale: 1.0
+  diffusion_eval_noise_seed: 27
+  diffusion_ego_status_dim: 8
+  diffusion_vlm_hidden_dim: 1536
+  diffusion_use_ar_proposal_tokens: false
+  diffusion_noise_group_diagnostic: 0
+  # No ddim_sampling_eta key, so it defaults to 0.0 (dit.py:198) -- and that is the point. The model
+  # is in eval mode for the whole run, so the DiT runs the 12-step deployment sampler with eta 0 and
+  # seed 27: the pool the head learns to re-rank is the pool it will be given at deployment, sample
+  # for sample. Stage 3 needed eta>0 for a per-step density; nothing here differentiates the sampler.
+  ddim_num_train_timesteps: 1000
+  ddim_beta_schedule: "scaled_linear"
+  diffusion_num_inference_steps: 12
+  # Flow-matching-specific
+  flow_matching_num_timestep_buckets: 1000
+  flow_matching_noise_beta_alpha: 1.5
+  flow_matching_noise_beta_beta: 1.0
+  flow_matching_noise_scale: 0.999
+
+  ####################
+  # Stage4: bounded selection residual
+  #
+  # rl_enabled          builds `score_decoder.rl_residual_head` and switches the scorer's output to
+  #                     pdm_score = pdm_score_base + rl_residual_bound * tanh(residual)
+  #                     (score.py:336). Off, the head does not exist and `rl_weight` is inert.
+  # rl_residual_only    freeze everything else, and build the model in eval mode. Both halves matter:
+  #                     the scorer's own dropout would perturb the base logit the correction is
+  #                     measured against, and the DiT's train branch reconstructs a GT-noised sample
+  #                     in one step instead of running the sampler deployment uses.
+  # rl_residual_bound   the cap on the correction, in base-logit units (the base score is a log-space
+  #                     sum, not a PDM score in [0,1]). Two proposals can only swap places if their
+  #                     base logits are within 2*bound, so this is the real capacity knob: at 0.05
+  #                     roughly a quarter of the gap is out of reach by construction. That is
+  #                     deliberate -- the within-scene spread of the base logit is ~0.3, so a bound
+  #                     of 0.05 keeps the head an edit to the Stage 2 ranking rather than a
+  #                     replacement of it, and the previous unbounded attempt reached 0.46 and
+  #                     overwrote the ranking wholesale. Raise it only after a run at 0.05 is
+  #                     measured, and watch `rl_residual`: pinned near the bound means saturation.
+  rl_enabled: true
+  rl_residual_only: true
+  rl_residual_bound: 0.05
+
+  ####################
+  # VLM feature cache
+  use_vlm_feature_cache: true
+  vlm_feature_cache_path: ""
+  vlm_feature_cache_format: gz
+  vlm_feature_cache_name: internvl_feature
+  vlm_hidden_key: last_hidden_state
+
+  ####################
+  # PDM scoring weights
+  # The scorer head's argmax weights, i.e. how the base logit combines the six sub-heads. Unchanged
+  # from Stage 2 on purpose: the residual is defined as an edit to *this* ranking, so moving these
+  # would change the thing being edited and the navtest comparison would not be against the init.
+  noc: 1.0
+  dac: 1.0
+  ddc: 0.0
+  ttc: 5.0
+  ep: 5.0
+  comfort: 2.0
+
+  ####################
+  # Transformer feature dims
+  tf_d_model: 256 # general feature size of the model
+  tf_d_ffn: 1024 # hidden size of the heads
+
+  ####################
+  # Sensor config
+  cam_f0: [3]
+  cam_l0: [3]
+  cam_l1: []
+  cam_l2: []
+  cam_r0: [3]
+  cam_r1: []
+  cam_r2: []
+  cam_b0: [3]
+  lidar_pc: []
+
+  ####################
+  # Image branch params
+  image_size: [1148, 672] # input image size
+
+  image_backbone:
+    model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+    model_weights: weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors
+    use_lora: true
+    finetune: false
+    lora_rank: 32
+    focus_front_cam: false
+    use_feature_pooling: false
+    compress_fc: false
+
+  ####################
+  # Lidar branch params
+  lidar_min_x: -35
+  lidar_max_x: 35
+  lidar_min_y: -35
+  lidar_max_y: 35
+  lidar_image_size: [518, 518] # input image size
+  lidar_hist_max_per_pixel: 5
+  lidar_max_height: 100.0
+  lidar_split_height: 0.2
+  lidar_use_ground_plane: true
+  lidar_backbone:
+    model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+    model_weights: weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors
+    use_lora: true
+    finetune: false
+    lora_rank: 32
+    in_chans: 2 # 2 if use ground plane, 1 otherwise
+
+  ####################
+  # Scorer / refiner params
+  double_score: false
+  agent_pred: false
+  area_pred: false
+  bev_map: false
+  bev_agent: false
+  refiner_num_heads: 1
+  refiner_ls_values: 0.0
+  scorer_use_serial_vlm_context: false
+  scorer_use_mode_cross_attention: false
+  scorer_mode_cross_attn_heads: null
+
+
+####################
+# Loss weights
+#
+# Every term but `rl_weight` is 0.0, and each one is *structurally* dead rather than down-weighted:
+# `rl_residual_only` leaves the residual head as the only tensor with requires_grad, and no other
+# term in the total has a gradient path to it. `final_score_weight` is the one worth naming --
+# `_pdm_score_loss_bundle` reads `pred["pred_logit"]`, the six frozen BCE heads, and never touches
+# `pdm_score`, so it cannot reach the residual either. All of them are still logged, which is what
+# makes `final_score_loss` usable as a frozen-init check: it must not move over the run.
+loss:
+  _target_: navsim.agents.chainflow_vla.losses.loss.ChainFlowVLALoss
+  trajectory_weight: 0.0
+  inter_weight: 0.0
+  sub_score_weight: 0.0
+  final_score_weight: 0.0
+  pred_ce_weight: 0.0
+  pred_l1_weight: 0.0
+  pred_area_weight: 0.0
+  prev_weight: 0.0
+  agent_class_weight: 0.0
+  agent_box_weight: 0.0
+  bev_semantic_weight: 0.0
+  div_weight: 0.0
+  diffusion_loss_weight: 0.0
+  diffusion_trajectory_loss_weight: 0.0
+  # The whole objective: a per-scene hinge asking that some proposal inside the reward's tie band
+  # outrank the best proposal outside it, weighted by the reward actually at stake, plus an L2 anchor
+  # holding the correction near zero. Exactly zero once the selection is already good, which on the
+  # released Stage 2 is 77.7% of scenes.
+  rl_weight: 1.0
+  # Beat the opponent by this much, in base-logit units. With bound 0.05 the reachability gate keeps
+  # pairs whose base-logit deficit is at most (2*0.05 - 0.01) * 0.7 = 0.063.
+  rl_margin: 0.01
+  # A proposal counts as "good" if its true PDM score is within this of the group best. Not 0: ~22.6
+  # of the 64 proposals sit within 1e-3 of the oracle, so naming a single argmax would be arbitrary,
+  # and the cheapest member to lift is the one the frozen scorer already ranks highest.
+  rl_tie_band: 1.0e-3
+  # Fraction of the theoretical 2*bound swap range the gate will ask for. Below 1.0 so a swap can be
+  # made without pinning tanh at its limit -- asking for out-of-reach swaps is how the listwise-CE
+  # predecessor saturated at 91% of the bound within 1/5 of an epoch.
+  rl_reach_fraction: 0.7
+  # Weight on the L2 anchor pulling (pdm_score - pdm_score_base) to 0. Small, because it is a leash
+  # and not the objective; without it the correction drifts wherever the hinge has no signal, which
+  # is most of the pool.
+  rl_anchor_weight: 0.01
+  # THE new clause, and the reason this stage is worth running after four failed RL attempts. Nothing
+  # may be promoted that is worse than the base argmax on noc, dac or ttc (loss.py _RL_SAFETY_CHANNELS)
+  # -- and because ineligible proposals join the opponent pool, the term actively pushes such
+  # proposals down instead of merely declining to promote them. Every earlier attempt raised
+  # ego_progress by 0.003-0.005 and paid 0.007-0.032 of ttc for it; this is the constraint that makes
+  # that trade unrepresentable rather than merely discouraged. It is also the untested part of this
+  # objective: `rl_safe_frac` and the per-sub-metric navtest split are the things to read first.
+  rl_safety_guard: true
+  # No rl_residual_bound here. loss.py:859 passes `config.rl_residual_bound` into the bundle, which
+  # overrides the ctor value, so a second copy could only be a way for the two to disagree.
+
+####################
+# Checkpoint
+# Stage 4 starts from a Stage 2 checkpoint in full; tools/run_train_stage4.sh sets this.
+# strict=False because `rl_residual_head` does not exist in a Stage 2 checkpoint -- which also means
+# a silent typo in the key would load nothing and still run. The launcher's pre-flight asserts the
+# head is present and is the only trainable tensor.
+checkpoint_path: ''
+checkpoint_strict_load: false
+
+####################
+# Optimizer / scheduler
+# A fresh head on a frozen trunk, not a fine-tune of pretrained weights, so this is not the 2e-5
+# Stage 3 uses to avoid erasing what it starts from -- there is nothing here to erase. It is also not
+# Stage 2's 2e-4: the head is the only thing moving and the tanh bound plus the L2 anchor are what
+# keep it an edit, so the failure mode to avoid is saturation, not divergence. Note the LR is
+# sqrt-scaled against base_batch_size (chainflow_vla_agent.py:563), so a global batch of 48 runs at
+# 1e-4 * sqrt(48/64) = 8.66e-5. `rl_residual` is the readout: if it climbs to the bound and stays
+# there, this is too high.
+lr_args:
+  name: AdamW
+  base_lr: 1e-4
+  base_batch_size: 64
+scheduler_args:
+  num_epochs: 4  # single source of truth for Lightning max_epochs + LR scheduler
+
+####################
+# Runtime / training
+batch_size: ${dataloader.params.batch_size}
+num_gpus: 8 # the batchsize is per gpu --> need to update for steps
+# null = follow CHAINFLOW_ENABLE_RAY env (default on for training). PDM eval sets agent.enable_ray=false.
+enable_ray: null
+
+progress_bar: false # default progress bar. if false replace by a console print every N iterations
+console_log_every_n_steps: 100
+
+# Keep a second checkpoint at the best `val/score_epoch` -- the deployed PDM score of the val split,
+# not a loss. Needs trainer.params.limit_val_batches > 0, which is 0.0 in default_training.yaml, so
+# it stays false here; tools/run_train_stage4.sh turns both on together.
+best_val_checkpoint: false

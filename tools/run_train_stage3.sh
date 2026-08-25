@@ -48,7 +48,7 @@ PYTHON=/data/conda/envs/VAR/bin/python
 # first training step, before any optimizer step -- as the frozen teacher the anchor leashes
 # to. That is why a mid-run Lightning resume is refused below: on resume the deepcopy would
 # snapshot the partly-trained policy and the leash would follow the thing it is restraining.
-STAGE2_CKPT="${STAGE2_CKPT:-/data/navsim/VAR/exp/var/train_stage2/08.18_20.23/lightning_logs/version_0/checkpoints/last.ckpt}"
+STAGE2_CKPT="${STAGE2_CKPT:-/data/navsim/VAR/exp/var/train_stage2/08.11_18.15/lightning_logs/version_2/checkpoints/last.ckpt}"
 
 # ---- edit me: reward weights ----------------------------------------------------------
 # Reward of one draw = noc * dac * (EP*w_ep + TTC*w_ttc + C*w_c) / (w_ep + w_ttc + w_c).
@@ -118,7 +118,7 @@ ADVANTAGE_CLIP="${ADVANTAGE_CLIP:-10.0}"
 #         4 is the measured length -- both arms above peak at ep2 and give back ~0.0012 by ep3.
 #         Raising it does not just add epochs, it stretches the cosine, so ep0-3 of an 8-epoch run
 #         are not the ep0-3 in that table.
-EPOCHS="${EPOCHS:-4}"
+EPOCHS="${EPOCHS:-15}"
 
 # ---- edit me: validation ----------------------------------------------------------------
 # VAL_BATCHES  trainer.params.limit_val_batches. 0.0 disables validation (the repo default).
@@ -138,6 +138,22 @@ EPOCHS="${EPOCHS:-4}"
 VAL_BATCHES_EXPLICIT="${VAL_BATCHES+set}"
 VAL_BATCHES="${VAL_BATCHES:-1.0}"
 BEST_VAL="${BEST_VAL:-true}"
+
+# ---- edit me: reward-std dump -----------------------------------------------------------
+# STD_DUMP  directory to append one `token,reward_std` row per scene per step into, one file per
+#           rank. Empty string disables it.
+#
+# On by default because it is free: ~5 MB per epoch, no extra forward pass, no synchronisation.
+# What it buys is the gate. `drop_degenerate_groups: true` already zeroes any scene whose K draws
+# all earn the same reward, so about half of navtrain contributes nothing but still pays for a
+# full K=8 DDIM rollout. Feed this dump to tools/build_grpo_active_filter.py to get a scene_filter
+# yaml of only the scenes that carried gradient, and pass it as TRAIN_TEST_SPLIT to the next run.
+#
+# Measured caveat, from split-half over K=8 on 300 navtrain scenes: the mask is 92.7% stable
+# (phi +0.85), and a 4-draw mask kept 43.7% of scenes for a 2.29x speedup while retaining 84.0%
+# of gradient mass. So the subset run is 2x faster but NOT gradient-identical -- 16% of the mass
+# sits in the ~5% of scenes whose spread is small enough to flip.
+STD_DUMP="${STD_DUMP-${REPO}/exp/${EXPERIMENT_NAME:-train_stage3_grpo}/grpo_std_dump/$(date +%m.%d_%H.%M)}"
 # --------------------------------------------------------------------------------------
 
 # navtrain VLM cache, same one Stage 2 trained on -- the policy being post-trained has to see
@@ -257,6 +273,7 @@ else
 fi
 echo "[stage3] val    = limit_val_batches ${VAL_BATCHES}, best_val_checkpoint ${BEST_VAL}, eta 0.0"
 echo "[stage3] length = ${EPOCHS} epochs${MAX_STEPS:+ (overridden to 1 by MAX_STEPS=${MAX_STEPS})}"
+echo "[stage3] std    = ${STD_DUMP:-off}"
 
 PYTHON_BIN="${PYTHON}" \
 AGENT=chainflow_vla_stage3_grpo \
@@ -265,6 +282,7 @@ TRAIN_PRETRAIN_CKPT_PATH="${STAGE2_CKPT}" \
 VLM_FEATURE_CACHE_PATH="${VLM_CACHE}" \
 GPUS_PER_NODE="${GPUS_PER_NODE}" \
 EXPERIMENT_NAME="${EXPERIMENT_NAME}" \
+VAR_GRPO_STD_DUMP="${STD_DUMP}" \
 TRAIN_EXTRA_OVERRIDES="${overrides}" \
   bash scripts/training/train_chainflow_vla.sh \
   2>&1 | tee -a "${REPO}/exp/${EXPERIMENT_NAME}.log"

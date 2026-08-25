@@ -326,6 +326,8 @@ def _oracle_diagnostic_row(
         "_true_scores": true_scores.astype(np.float32),
         "_proposal_logits": proposal_logits.astype(np.float32),
         "_true_subscores": _sub_scores(proposal_results),
+        # Same [64, 6] layout as `_true_subscores`, so the two can be differenced directly.
+        "_pred_subprobs": np.asarray(prediction["proposal_subprobs"], dtype=np.float32),
     }
 
     if prediction.get("ar_proposals") is not None:
